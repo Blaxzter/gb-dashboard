@@ -182,3 +182,86 @@ export function matchChoralbuchMelodie(parsed, melodien, lieder) {
         (!second || top.score - second.score >= TITLE_ONLY_MARGIN);
     return { melodie: clear ? top.melodie : null, suggestions, warnings };
 }
+
+// Ab hier gilt der Liedtitel als „passt zur Liednummer".
+const LIED_TITLE_CONFIRM = 0.6;
+// Passt die Nummer zu Lied und Melodie, muss der Titel so viel besser zur
+// Melodie passen, damit es als Choralbuch-Finale gilt.
+const TITLE_TIEBREAK_MARGIN = 0.1;
+
+/**
+ * Gehört eine Finale-Datei (.musx/.mus) zum Gesangbuchsatz eines Lieds
+ * (gesangbuchlied.finale_file) oder zum Choralbuchsatz einer Melodie
+ * (melodie.choralbuchFinaleFile)? Anders als beim PDF verrät das Format nichts,
+ * und beide heißen „<Nr> <Titel>.musx" – die Nummer ist mal die Liednummer,
+ * mal die Choralbuchnummer. Entschieden wird also daran, wozu Nummer *und*
+ * Titel passen. Ein gleichnamiges PDF in derselben Queue ist das stärkere
+ * Signal; das prüft die Upload-Ansicht vorher.
+ *
+ * @param {{liednummer:string|null}} parsed   aus parseFilename
+ * @param {{lied:object, textSim:number}|null} topLied  bester Lied-Vorschlag
+ * @param {{melodie:object|null, suggestions:Array}|null} melodieMatch  aus matchChoralbuchMelodie
+ * @returns {{target:'choralbuch'|'gesangbuch', confidence:'sicher'|'vermutet', reasons:string[]}}
+ */
+export function guessFinaleTarget(parsed, topLied, melodieMatch) {
+    const n = parsed?.liednummer;
+    if (!n) {
+        return {
+            target: 'gesangbuch',
+            confidence: 'vermutet',
+            reasons: ['Keine Nummer im Dateinamen – als Gesangbuch-Finale angenommen'],
+        };
+    }
+    const top = melodieMatch?.suggestions?.[0];
+    const melodieOk =
+        !!melodieMatch?.melodie && !!top?.nummerMatch && top.titleScore >= CHORALBUCH_TITLE_CONFIRM;
+    const lied = topLied?.lied;
+    const liedNummerOk =
+        !!lied &&
+        (String(lied.liednummer2026 ?? '') === n || String(lied.liednummer2000 ?? '') === n);
+    const liedOk = liedNummerOk && (topLied.textSim ?? 0) >= LIED_TITLE_CONFIRM;
+
+    if (melodieOk && !liedOk) {
+        return {
+            target: 'choralbuch',
+            confidence: liedNummerOk ? 'vermutet' : 'sicher',
+            reasons: [
+                `Nr. ${n} und Titel passen zu Choralbuch-Melodie „${melodieMatch.melodie.titel}"`,
+                liedNummerOk
+                    ? `Lied ${n} hat einen anderen Titel`
+                    : `Kein Lied mit Nummer ${n} und passendem Titel`,
+            ],
+        };
+    }
+    // Nummer passt zu beidem: Entscheidet der Titel klar für die Melodie
+    // („350 Wir sind eins in dem Herren" vs. Lied 350 „Lobe den Herren"), ist es
+    // der Choralbuchsatz – sonst bleibt es beim Lied.
+    if (melodieOk && liedOk && top.titleScore - topLied.textSim >= TITLE_TIEBREAK_MARGIN) {
+        return {
+            target: 'choralbuch',
+            confidence: 'vermutet',
+            reasons: [
+                `Nr. ${n} passt zu Lied „${lied.titel}" und Choralbuch-Melodie „${melodieMatch.melodie.titel}"`,
+                'Titel passt besser zur Melodie',
+            ],
+        };
+    }
+    if (melodieOk && liedOk) {
+        return {
+            target: 'gesangbuch',
+            confidence: 'vermutet',
+            reasons: [
+                `Nr. ${n} passt sowohl zu Lied „${lied.titel}" als auch zu Choralbuch-Melodie „${melodieMatch.melodie.titel}" – bitte prüfen`,
+            ],
+        };
+    }
+    return {
+        target: 'gesangbuch',
+        confidence: liedOk ? 'sicher' : 'vermutet',
+        reasons: [
+            liedOk
+                ? `Nr. ${n} und Titel passen zu Lied „${lied.titel}"`
+                : `Passt zu keiner Choralbuch-Melodie – als Gesangbuch-Finale angenommen`,
+        ],
+    };
+}

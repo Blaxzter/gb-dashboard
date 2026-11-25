@@ -8,7 +8,12 @@ import { analyzePdfAlignment } from '@/assets/js/pdfAlign.js';
 import { applyCorrections } from '@/assets/js/lyricsAlign.js';
 import { fingerprintFromFile, inspectNotenPdfFile } from '@/assets/js/notenFingerprintLoader.js';
 import { isRein, isGenommen } from '@/assets/js/gesangbuchChecks.js';
-import { normalize, hybridScore, matchChoralbuchMelodie } from '@/assets/js/titleMatch.js';
+import {
+    normalize,
+    hybridScore,
+    matchChoralbuchMelodie,
+    guessFinaleTarget,
+} from '@/assets/js/titleMatch.js';
 import {
     classifyNotenPdf,
     pdfKindLabel,
@@ -449,7 +454,7 @@ function scoreLied(lied, parsed, query) {
             `${usedFallback ? 'Strophe 1' : 'Titel'} ~ ${(textSim * 100).toFixed(0)}%`,
         );
     }
-    return { lied, score, reason: reason.join(', ') };
+    return { lied, score, textSim, reason: reason.join(', ') };
 }
 
 async function rankLiederAsync(parsed, onProgress) {
@@ -483,13 +488,19 @@ function matchMelodie(parsed) {
     return matchChoralbuchMelodie(parsed, store.melodies, store.gesangbuchlieder);
 }
 
-// Alle Hinweise eines Items: zum PDF selbst und – beim Choralbuchsatz – zur
-// Melodie-Zuordnung.
+// Items, die an die Melodie statt ans Lied gehen: der Choralbuchsatz als PDF
+// (choralbuchNoten) und seine Finale-Quelldatei (choralbuchFinaleFile).
+const MELODIE_KINDS = ['choralbuch', 'choralbuch_finale'];
+
+function isMelodieItem(item) {
+    return MELODIE_KINDS.includes(item?.kind);
+}
+
+// Alle Hinweise eines Items: zum PDF selbst und – beim Choralbuchsatz bzw.
+// Choralbuch-Finale – zur Melodie-Zuordnung.
 function itemWarnings(item) {
-    if (!item.pdfInfo) return [];
-    return item.kind === 'choralbuch'
-        ? [...item.pdfInfo.warnings, ...item.melodieWarnings]
-        : item.pdfInfo.warnings;
+    const own = item.pdfInfo?.warnings || [];
+    return isMelodieItem(item) ? [...own, ...(item.melodieWarnings || [])] : own;
 }
 
 async function inspectPdf(file) {
@@ -522,11 +533,87 @@ function setPdfKind(item, pdfKind) {
     item.conflictChoice = null;
     item.status = 'unmatched';
     refreshItemStatus(item);
+    // Eine gleichnamige Finale-Datei folgt dem PDF (sofern nicht per Hand gesetzt).
+    pairFinaleWithPdf();
     sortQueue();
 }
 
 function pdfKindOf(item) {
     return item.kind === 'choralbuch' ? PDF_KIND_CHORALBUCH : PDF_KIND_GESANGBUCH;
+}
+
+// --- Choralbuch-Finale ---------------------------------------------------------
+// Eine .musx/.mus ist entweder der Gesangbuchsatz eines Lieds (finale_file) oder
+// der Choralbuchsatz einer Melodie (melodie.choralbuchFinaleFile). In der Queue
+// ist das kind 'finale' bzw. 'choralbuch_finale'; item.finaleInfo hält, wie es
+// erkannt wurde.
+
+function finaleKindLabel(kind) {
+    return kind === 'choralbuch_finale' ? 'Choralbuch-Finale' : 'Gesangbuch-Finale';
+}
+
+function applyFinaleKind(item, kind) {
+    item.kind = kind;
+    item.conflictChoice = null;
+    item.status = 'unmatched';
+    refreshItemStatus(item);
+}
+
+// Per Hand zwischen Gesangbuch- und Choralbuch-Finale umschalten.
+function setFinaleKind(item, kind) {
+    if (!item.finaleInfo || ['uploading', 'done'].includes(item.status)) return;
+    if (item.kind === kind) return;
+    // Per Hand gesetzt: ein gleichnamiges PDF überstimmt das nicht mehr.
+    item.kindManual = true;
+    applyFinaleKind(item, kind);
+    sortQueue();
+}
+
+// Wie sicher die Erkennung ist: Ein gleichnamiges PDF macht sie sicher.
+function finaleConfidence(item) {
+    if (!item.finaleInfo) return null;
+    return item.finaleInfo.pairedPdf ? 'sicher' : item.finaleInfo.confidence;
+}
+
+function finaleReasons(item) {
+    if (!item.finaleInfo) return [];
+    if (item.finaleInfo.pairedPdf) {
+        return [
+            `Gleichnamiges PDF „${item.finaleInfo.pairedPdf}" ist ein ` +
+                (item.kind === 'choralbuch_finale' ? 'Choralbuchsatz' : 'Gesangbuchsatz'),
+        ];
+    }
+    return item.finaleInfo.reasons;
+}
+
+function finalePairKey(parsed) {
+    return `${parsed.liednummer || ''}|${parsed.normalizedBase}`;
+}
+
+// Liegt ein gleichnamiges PDF in der Queue, entscheidet dessen Format-Erkennung
+// auch über die Finale-Datei – sie ist die Quelle genau dieses Satzes. Beim
+// Choralbuchsatz übernimmt sie dessen Melodie. Per Hand gesetzte Finale-Items
+// und solche, die schon hochgeladen werden, bleiben unberührt.
+function pairFinaleWithPdf() {
+    const pdfByKey = new Map();
+    queue.value.forEach((q) => {
+        if (q.pdfInfo) pdfByKey.set(finalePairKey(q.parsed), q);
+    });
+    queue.value.forEach((q) => {
+        if (!q.finaleInfo || q.kindManual) return;
+        if (['uploading', 'done', 'skipped'].includes(q.status)) return;
+        const pdf = pdfByKey.get(finalePairKey(q.parsed));
+        const kind = pdf
+            ? pdf.kind === 'choralbuch'
+                ? 'choralbuch_finale'
+                : 'finale'
+            : q.finaleInfo.kind;
+        q.finaleInfo.pairedPdf = pdf ? pdf.name : null;
+        const melodieId = kind === 'choralbuch_finale' && pdf?.melodieId ? pdf.melodieId : q.melodieId;
+        if (q.kind === kind && q.melodieId === melodieId) return;
+        q.melodieId = melodieId;
+        applyFinaleKind(q, kind);
+    });
 }
 
 function lookupMelodie(id) {
@@ -564,7 +651,7 @@ function melodieAdminUrl(melodieId) {
 
 // Die Queue-Id, an die ein Item hochgeladen wird: Lied oder (Choralbuch) Melodie.
 function targetId(item) {
-    return item.kind === 'choralbuch' ? item.melodieId : item.liedId;
+    return isMelodieItem(item) ? item.melodieId : item.liedId;
 }
 
 function pdfPoolKey(parsed) {
@@ -635,6 +722,9 @@ async function addFiles(files) {
                 if (pdfInfo.kind === PDF_KIND_CHORALBUCH) kind = 'choralbuch';
                 melodieMatch = matchMelodie(parsed);
             }
+            // Finale: Melodie ebenfalls vorschlagen; ob Gesangbuch- oder
+            // Choralbuch-Finale, wird nach dem Lied-Ranking entschieden.
+            if (kind === 'finale') melodieMatch = matchMelodie(parsed);
             console.log('[matching] START', {
                 fileIndex: matching_progress.value.fileIndex,
                 fileTotal: matching_progress.value.fileTotal,
@@ -662,6 +752,17 @@ async function addFiles(files) {
             });
             const top = suggestions[0];
             const autoMatch = top && top.score >= AUTO_MATCH_THRESHOLD ? top.lied : null;
+            let finaleInfo = null;
+            if (kind === 'finale') {
+                const guess = guessFinaleTarget(parsed, top, melodieMatch);
+                finaleInfo = {
+                    kind: guess.target === 'choralbuch' ? 'choralbuch_finale' : 'finale',
+                    confidence: guess.confidence,
+                    reasons: guess.reasons,
+                    pairedPdf: null,
+                };
+                kind = finaleInfo.kind;
+            }
             // SVG: Object-URL der Datei; PDF: gerenderte erste Seite (Data-URL).
             const previewUrl =
                 kind === 'svg' ? URL.createObjectURL(file) : pdfInfo?.previewUrl || null;
@@ -674,7 +775,9 @@ async function addFiles(files) {
                 parsed,
                 // Seite betrifft nur das PDF-Notenbild; SVG/MXL/Finale/MIDI und der
                 // Choralbuchsatz haben eigene Felder.
-                page: ['mxl', 'finale', 'midi', 'choralbuch'].includes(kind) ? null : parsed.page,
+                page: ['mxl', 'finale', 'midi', 'choralbuch', 'choralbuch_finale'].includes(kind)
+                    ? null
+                    : parsed.page,
                 // MIDI-Trio-Slot (Vorspiel/Strophe/Ausleitung); ohne Suffix -> Strophe.
                 midiVariant: kind === 'midi' ? parsed.midiVariant || 'main' : null,
                 // Erkennung Gesangbuch-/Choralbuchsatz (nur PDFs) und ob per Hand
@@ -686,6 +789,8 @@ async function addFiles(files) {
                     reasons: pdfInfo.reasons,
                     warnings: pdfInfo.warnings,
                 },
+                // Erkennung Gesangbuch-/Choralbuch-Finale (nur .musx/.mus).
+                finaleInfo,
                 kindManual: false,
                 liedId: autoMatch?.id || null,
                 suggestions,
@@ -706,6 +811,8 @@ async function addFiles(files) {
     }
     // SVG <-> PDF paaren, damit die SVG optional am PDF ausgerichtet werden kann.
     pairSvgWithPdf();
+    // Finale-Datei folgt einem gleichnamigen PDF (Gesangbuch- vs. Choralbuchsatz).
+    pairFinaleWithPdf();
     sortQueue();
     if (queue.value.length > 0) dropbox_collapsed.value = true;
     runScanWorker();
@@ -817,7 +924,10 @@ function lookupLied(id) {
 
 // Liegt im Zielfeld (Lied bzw. Melodie) schon eine Datei? -> Konflikt.
 function targetHasFile(item) {
-    if (item.kind === 'choralbuch') return !!lookupMelodie(item.melodieId)?.choralbuchNoten;
+    if (isMelodieItem(item)) {
+        const { field } = fieldFor(item);
+        return !!lookupMelodie(item.melodieId)?.[field];
+    }
     return liedHasField(lookupLied(item.liedId), item);
 }
 
@@ -835,6 +945,10 @@ function fieldFor(item) {
     // Choralbuchsatz -> Feld auf der Melodie (nicht auf dem Lied).
     if (item.kind === 'choralbuch') {
         return { field: 'choralbuchNoten', fileField: 'choralbuch_noten_file' };
+    }
+    // Finale-Quelldatei des Choralbuchsatzes -> ebenfalls an die Melodie.
+    if (item.kind === 'choralbuch_finale') {
+        return { field: 'choralbuchFinaleFile', fileField: 'choralbuch_finale_file' };
     }
     if (item.kind === 'mxl') {
         return { field: 'notentext_mxml', fileField: 'notentext_mxml_file' };
@@ -896,12 +1010,17 @@ const FINALE_FOLDER_ID =
 const MIDI_FOLDER_ID =
     import.meta.env.VITE_MIDI_FOLDER_ID || 'd0d76c68-87fe-4c23-a799-753d38f584c5';
 
-// Choralbuchsätze optional in einen eigenen Ordner, sonst zu den Notenbildern.
+// Choralbuchsätze (PDF) in den eigenen Ordner „Choralbuchsätze".
 const CHORALBUCH_FOLDER_ID =
-    import.meta.env.VITE_CHORALBUCH_FOLDER_ID || NOTENTEXT_FOLDER_ID;
+    import.meta.env.VITE_CHORALBUCH_FOLDER_ID || 'a5e970e1-df58-4d9d-aab8-c4a30487cf1a';
+
+// Finale-Quelldateien der Choralbuchsätze: eigener Ordner „ChoralbuchFinaleFiles".
+const CHORALBUCH_FINALE_FOLDER_ID =
+    import.meta.env.VITE_CHORALBUCH_FINALE_FOLDER_ID || '48ed5a1d-7b24-41b6-91da-f65f63f0e3b7';
 
 function folderForItem(item) {
     if (item.kind === 'choralbuch') return CHORALBUCH_FOLDER_ID;
+    if (item.kind === 'choralbuch_finale') return CHORALBUCH_FINALE_FOLDER_ID;
     if (item.kind === 'finale') return FINALE_FOLDER_ID;
     if (item.kind === 'midi') return MIDI_FOLDER_ID;
     return NOTENTEXT_FOLDER_ID;
@@ -928,10 +1047,10 @@ async function patchLiedField(liedId, field, fileId, extraFields = null) {
     return resp.data.data;
 }
 
-// Choralbuchsatz hochladen und an die Melodie hängen (Issue #108). Kein
-// Fingerabdruck und kein notentext_uploaded_at – beides betrifft nur den
-// Gesangbuch-Notentext.
-async function processChoralbuchItem(item) {
+// Choralbuchsatz bzw. dessen Finale-Datei hochladen und an die Melodie hängen
+// (Issue #108). Kein Fingerabdruck und kein notentext_uploaded_at – beides
+// betrifft nur den Gesangbuch-Notentext.
+async function processMelodieItem(item) {
     const melodie = lookupMelodie(item.melodieId);
     if (!melodie) {
         item.status = item.melodieId ? 'error' : 'unmatched';
@@ -951,14 +1070,15 @@ async function processChoralbuchItem(item) {
     try {
         const uploaded = await uploadBlob(item.file, item.file.name, item.name, folderForItem(item));
         item.uploadedFileId = uploaded.id;
+        const { field, fileField } = fieldFor(item);
         await axios.patch(`${import.meta.env.VITE_BACKEND_URL}/items/melodie/${melodie.id}`, {
-            choralbuchNoten: uploaded.id,
+            [field]: uploaded.id,
         });
         store.file.push(uploaded);
         // Die Lieder zeigen auf dasselbe Melodie-Objekt, das Karussell sieht
         // den neuen Satz also sofort.
-        melodie.choralbuchNoten = uploaded.id;
-        melodie.choralbuch_noten_file = uploaded;
+        melodie[field] = uploaded.id;
+        melodie[fileField] = uploaded;
         item.status = 'done';
     } catch (e) {
         item.status = 'error';
@@ -967,7 +1087,7 @@ async function processChoralbuchItem(item) {
 }
 
 async function processItem(item) {
-    if (item.kind === 'choralbuch') return processChoralbuchItem(item);
+    if (isMelodieItem(item)) return processMelodieItem(item);
     if (!item.liedId) {
         item.status = 'unmatched';
         item.errorMessage = 'Kein Lied zugeordnet';
@@ -1150,7 +1270,7 @@ const groups = computed(() => {
     const byMelodie = new Map();
     const unmatched = [];
     for (const item of queue.value) {
-        if (item.kind === 'choralbuch') {
+        if (isMelodieItem(item)) {
             if (item.melodieId) {
                 if (!byMelodie.has(item.melodieId)) byMelodie.set(item.melodieId, []);
                 byMelodie.get(item.melodieId).push(item);
@@ -1240,7 +1360,7 @@ function setGroupMelodie(group, melodie) {
 
 function detachItem(item) {
     if (['uploading', 'done'].includes(item.status)) return;
-    if (item.kind === 'choralbuch') {
+    if (isMelodieItem(item)) {
         item.melodieId = null;
         item.conflictChoice = null;
         refreshItemStatus(item);
@@ -1324,10 +1444,11 @@ function buildSummaryText() {
     if (done.length) {
         lines.push(`Hochgeladen (${done.length}):`);
         done.forEach((q) => {
-            if (q.kind === 'choralbuch') {
+            if (isMelodieItem(q)) {
                 const m = lookupMelodie(q.melodieId);
+                const what = q.kind === 'choralbuch' ? 'Choralbuchsatz' : 'Choralbuch-Finale';
                 lines.push(
-                    `  • Melodie „${m?.titel || ''}" (Choralbuch-Nr. ${m?.choralbuchNummer ?? '–'}) – Choralbuchsatz (${q.name})`,
+                    `  • Melodie „${m?.titel || ''}" (Choralbuch-Nr. ${m?.choralbuchNummer ?? '–'}) – ${what} (${q.name})`,
                 );
                 return;
             }
@@ -1338,7 +1459,7 @@ function buildSummaryText() {
                     : q.kind === 'svg'
                         ? 'SVG'
                         : q.kind === 'finale'
-                            ? 'Finale'
+                            ? 'Gesangbuch-Finale'
                             : q.kind === 'midi'
                                 ? `MIDI ${midiVariantLabel(q.midiVariant)}`
                                 : `Gesangbuchsatz Seite ${q.page}`;
@@ -1456,7 +1577,9 @@ async function shareSummary() {
                         PDFs werden am Format erkannt: Gesangbuchseite (120 × 176 mm) →
                         Notentext des Lieds, A4 quer → vierstimmiger Choralbuchsatz der Melodie.
                         Choralbuchsätze bitte als „&lt;Choralbuchnummer&gt; &lt;Titel&gt;.pdf"
-                        benennen – die Nummer bestimmt die Melodie.
+                        benennen – die Nummer bestimmt die Melodie. Eine gleichnamige
+                        Finale-Datei (.musx) geht mit an dieselbe Stelle: zum Choralbuchsatz
+                        an die Melodie, sonst ans Lied.
                     </div>
                 </div>
             </div>
@@ -1710,7 +1833,7 @@ async function shareSummary() {
                     </template>
                 </template>
                 <template
-                    v-else-if="group.kind === 'unmatched' && group.items[0].kind === 'choralbuch'"
+                    v-else-if="group.kind === 'unmatched' && isMelodieItem(group.items[0])"
                 >
                     <v-icon color="warning">mdi-alert-outline</v-icon>
                     <v-autocomplete
@@ -1721,7 +1844,9 @@ async function shareSummary() {
                         density="compact"
                         hide-details
                         clearable
-                        label="Melodie wählen (Choralbuchsatz)"
+                        :label="group.items[0].kind === 'choralbuch'
+                            ? 'Melodie wählen (Choralbuchsatz)'
+                            : 'Melodie wählen (Choralbuch-Finale)'"
                         style="min-width: 320px; max-width: 480px"
                         :disabled="['uploading', 'done'].includes(group.items[0].status)"
                         @update:model-value="(v) => setMelodie(group.items[0], lookupMelodie(v))"
@@ -1892,8 +2017,10 @@ async function shareSummary() {
                         <v-icon size="40" color="error">mdi-file-pdf-box</v-icon>
                         <div class="text-caption text-medium-emphasis mt-1">PDF</div>
                     </template>
-                    <template v-else-if="item.kind === 'finale'">
-                        <v-icon size="40" color="purple">mdi-file-music-outline</v-icon>
+                    <template v-else-if="item.kind === 'finale' || item.kind === 'choralbuch_finale'">
+                        <v-icon size="40" :color="item.kind === 'choralbuch_finale' ? 'pink' : 'purple'">
+                            mdi-file-music-outline
+                        </v-icon>
                         <div class="text-caption text-medium-emphasis mt-1">Finale</div>
                     </template>
                     <template v-else-if="item.kind === 'midi'">
@@ -1980,12 +2107,83 @@ async function shareSummary() {
                                 <div v-for="(w, wi) in itemWarnings(item)" :key="wi">• {{ w }}</div>
                             </v-tooltip>
                         </template>
+                        <!-- Erkannter Finale-Typ (Gesangbuch/Choralbuch) mit Begründung -->
+                        <template v-if="item.finaleInfo">
+                            <v-tooltip location="top" max-width="420">
+                                <template #activator="{ props }">
+                                    <v-chip
+                                        v-bind="props"
+                                        size="x-small"
+                                        :variant="finaleConfidence(item) === 'sicher' || item.kindManual ? 'flat' : 'outlined'"
+                                        :color="item.kind === 'choralbuch_finale' ? 'pink' : 'purple'"
+                                        prepend-icon="mdi-file-music-outline"
+                                    >
+                                        {{ finaleKindLabel(item.kind) }}
+                                        <template v-if="item.kindManual">&nbsp;(per Hand)</template>
+                                        <template v-else-if="finaleConfidence(item) !== 'sicher'">
+                                            &nbsp;(vermutet)
+                                        </template>
+                                    </v-chip>
+                                </template>
+                                <div class="font-weight-medium mb-1">
+                                    Erkannt als {{ finaleKindLabel(item.finaleInfo.pairedPdf ? item.kind : item.finaleInfo.kind) }}
+                                    ({{ finaleConfidence(item) }})
+                                </div>
+                                <div v-for="(r, ri) in finaleReasons(item)" :key="ri">• {{ r }}</div>
+                                <div v-if="item.kindManual" class="mt-1">
+                                    Per Hand auf {{ finaleKindLabel(item.kind) }} umgestellt.
+                                </div>
+                            </v-tooltip>
+                            <v-tooltip
+                                :text="item.kind === 'choralbuch_finale'
+                                    ? 'Stattdessen als Gesangbuch-Finale (an das Lied) hochladen'
+                                    : 'Stattdessen als Choralbuch-Finale (an die Melodie) hochladen'"
+                                location="top"
+                            >
+                                <template #activator="{ props }">
+                                    <v-btn
+                                        v-bind="props"
+                                        icon="mdi-swap-horizontal"
+                                        variant="text"
+                                        size="x-small"
+                                        density="comfortable"
+                                        :disabled="['uploading', 'done'].includes(item.status)"
+                                        @click="setFinaleKind(item, item.kind === 'choralbuch_finale' ? 'finale' : 'choralbuch_finale')"
+                                    />
+                                </template>
+                            </v-tooltip>
+                            <v-tooltip
+                                v-if="itemWarnings(item).length"
+                                location="top"
+                                max-width="420"
+                            >
+                                <template #activator="{ props }">
+                                    <v-chip
+                                        v-bind="props"
+                                        size="x-small"
+                                        variant="tonal"
+                                        color="warning"
+                                        prepend-icon="mdi-alert-outline"
+                                    >
+                                        Hinweis
+                                    </v-chip>
+                                </template>
+                                <div v-for="(w, wi) in itemWarnings(item)" :key="wi">• {{ w }}</div>
+                            </v-tooltip>
+                        </template>
                         <v-chip
                             v-if="item.kind === 'choralbuch'"
                             size="x-small"
                             variant="tonal"
                         >
                             → melodie.choralbuchNoten
+                        </v-chip>
+                        <v-chip
+                            v-else-if="item.kind === 'choralbuch_finale'"
+                            size="x-small"
+                            variant="tonal"
+                        >
+                            → melodie.choralbuchFinaleFile
                         </v-chip>
                         <v-chip
                             v-else-if="item.kind === 'mxl'"
@@ -2009,10 +2207,8 @@ async function shareSummary() {
                             v-else-if="item.kind === 'finale'"
                             size="x-small"
                             variant="tonal"
-                            color="purple"
-                            prepend-icon="mdi-file-music-outline"
                         >
-                            Finale
+                            → lied.finale_file
                         </v-chip>
                         <template v-else-if="item.kind === 'midi'">
                             <v-chip
@@ -2225,6 +2421,9 @@ async function shareSummary() {
                             </template>
                             <template v-else-if="item.kind === 'choralbuch'">
                                 Melodie hat bereits einen Choralbuchsatz. Was tun?
+                            </template>
+                            <template v-else-if="item.kind === 'choralbuch_finale'">
+                                Melodie hat bereits eine Choralbuch-Finale-Datei. Was tun?
                             </template>
                             <template v-else-if="item.kind === 'midi'">
                                 Lied hat bereits eine MIDI-Datei für

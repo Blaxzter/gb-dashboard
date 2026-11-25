@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { matchChoralbuchMelodie, normalize, rankMelodienForChoralbuch } from './titleMatch.js';
+import {
+    guessFinaleTarget,
+    matchChoralbuchMelodie,
+    normalize,
+    rankMelodienForChoralbuch,
+} from './titleMatch.js';
 
 // Ausschnitt aus den echten Daten (Stand Issue #108).
 const MELODIEN = [
@@ -90,5 +95,47 @@ describe('matchChoralbuchMelodie', () => {
         );
         expect(r.melodie.id).toBe(289);
         expect(r.warnings).toEqual([]);
+    });
+});
+
+describe('guessFinaleTarget', () => {
+    const LIED_GEBT = { id: 5, titel: 'Gebt Gott die Ehre, ihr Christen der Welt', liednummer2026: 401 };
+    const match = (base, nr) => matchChoralbuchMelodie(parsed(base, nr), MELODIEN, LIEDER);
+
+    it('erkennt Choralbuch-Finale, wenn Nummer und Titel zur Melodie passen', () => {
+        const p = parsed('Gebt Gott die Ehre, ihr Christen der Welt', '112');
+        const g = guessFinaleTarget(p, { lied: LIED_GEBT, textSim: 1 }, match(p.normalizedBase, '112'));
+        expect(g.target).toBe('choralbuch');
+        expect(g.confidence).toBe('sicher');
+    });
+
+    it('bleibt beim Gesangbuch, wenn die Nummer die Liednummer ist', () => {
+        const p = parsed('Gebt Gott die Ehre, ihr Christen der Welt', '401');
+        const g = guessFinaleTarget(p, { lied: LIED_GEBT, textSim: 1 }, match(p.normalizedBase, '401'));
+        expect(g.target).toBe('gesangbuch');
+        expect(g.confidence).toBe('sicher');
+    });
+
+    it('nimmt bei Nummer, die zu Lied und Melodie passt, das Gesangbuch und fragt nach', () => {
+        const lied = { ...LIED_GEBT, liednummer2026: 112 };
+        const p = parsed('Gebt Gott die Ehre, ihr Christen der Welt', '112');
+        const g = guessFinaleTarget(p, { lied, textSim: 1 }, match(p.normalizedBase, '112'));
+        expect(g.target).toBe('gesangbuch');
+        expect(g.confidence).toBe('vermutet');
+    });
+
+    it('nimmt bei Nummer für beides die Melodie, wenn der Titel klar zu ihr passt', () => {
+        const lied = { id: 6, titel: 'Lobe den Herren', liednummer2026: 112 };
+        const p = parsed('Gebt Gott die Ehre', '112');
+        const g = guessFinaleTarget(p, { lied, textSim: 0.65 }, match(p.normalizedBase, '112'));
+        expect(g.target).toBe('choralbuch');
+        expect(g.confidence).toBe('vermutet');
+    });
+
+    it('ohne Nummer im Dateinamen: Gesangbuch, vermutet', () => {
+        const p = parsed('Gebt Gott die Ehre');
+        const g = guessFinaleTarget(p, { lied: LIED_GEBT, textSim: 1 }, match(p.normalizedBase, null));
+        expect(g.target).toBe('gesangbuch');
+        expect(g.confidence).toBe('vermutet');
     });
 });

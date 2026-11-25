@@ -324,6 +324,10 @@ export const useAppStore = defineStore('app', {
                 choralbuch_noten_file: obj.choralbuchNoten
                     ? file_grouped[obj.choralbuchNoten]
                     : null,
+                // Finale-Quelldatei (.musx/.mus) dieses Choralbuchsatzes.
+                choralbuch_finale_file: obj.choralbuchFinaleFile
+                    ? file_grouped[obj.choralbuchFinaleFile]
+                    : null,
             }));
             melodie = _.map(melodie, (obj) => ({
                 ...obj,
