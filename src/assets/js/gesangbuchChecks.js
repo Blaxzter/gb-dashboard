@@ -89,6 +89,27 @@ function dlfId(lied) {
     return Number.isNaN(num) ? id : num;
 }
 
+// Kategorie, die nur fremdsprachige Fassungen tragen – beim Abgleich der
+// Kategorien mit der deutschen Fassung ausgenommen (Issue #124).
+const ANDERE_SPRACHE_KATEGORIE = 'andere sprache';
+
+// Kategorien eines Liedes für den Abgleich deutsch ↔ fremdsprachig (Issue #124)
+// als Map(Schlüssel → Anzeigename), ohne „Andere Sprache“. `kategories` ist ein
+// Array von Verknüpfungen ({ kategorie_id, kategorie_name: { id, name } }) oder
+// fehlt; Schlüssel ist die Kategorie-ID, ersatzweise der Name.
+function vergleichsKategorien(lied) {
+    const list = Array.isArray(lied?.kategories) ? lied.kategories : [];
+    const map = new Map();
+    list.forEach((k) => {
+        const name = String(k?.kategorie_name?.name ?? '').trim();
+        if (name.toLowerCase() === ANDERE_SPRACHE_KATEGORIE) return;
+        const id = k?.kategorie_id ?? k?.kategorie_name?.id ?? null;
+        if (id == null && !name) return;
+        map.set(id != null ? `id:${id}` : `name:${name.toLowerCase()}`, name || `Kategorie #${id}`);
+    });
+    return map;
+}
+
 function strophen(lied) {
     return lied?.text?.strophenEinzeln || [];
 }
@@ -1265,6 +1286,52 @@ export const CHECKS = [
                 items.length === 0
                     ? 'Alle genommenen Lieder beginnen mit ihrem Titel.'
                     : `${items.length} Lied(er), deren 1. Strophe nicht mit dem Titel beginnt.`,
+                items,
+            );
+        },
+    },
+
+    {
+        id: 'liedfassung-kategorien',
+        category: 'Redaktion',
+        title: 'Liedfassungen tragen dieselben Kategorien',
+        description:
+            'Genommene Lieder mit Verweis auf eine deutsche Liedfassung (also fremdsprachige Fassungen) müssen dieselben Kategorien tragen wie das deutsche Lied – ausgenommen die Kategorie „Andere Sprache“, die nur an der fremdsprachigen Fassung steht. Gemeldet wird je fremdsprachiger Fassung, welche Kategorien nur bei ihr bzw. nur beim deutschen Lied hinterlegt sind.',
+        run({ genommen, alle }) {
+            const byId = _.keyBy(alle, 'id');
+            const items = [];
+            genommen.forEach((l) => {
+                const ref = dlfId(l);
+                if (ref == null) return;
+                const deutsch = byId[ref];
+                if (!deutsch) return;
+                const eigene = vergleichsKategorien(l);
+                const dt = vergleichsKategorien(deutsch);
+                const nurHier = [...eigene.keys()].filter((k) => !dt.has(k));
+                const nurDeutsch = [...dt.keys()].filter((k) => !eigene.has(k));
+                if (!nurHier.length && !nurDeutsch.length) return;
+                const namen = (map, keys) =>
+                    keys
+                        .map((k) => map.get(k))
+                        .sort((a, b) => a.localeCompare(b, 'de'))
+                        .join(', ');
+                const teile = [];
+                if (nurHier.length) teile.push(`nur hier: ${namen(eigene, nurHier)}`);
+                if (nurDeutsch.length) teile.push(`nur deutsch: ${namen(dt, nurDeutsch)}`);
+                const dtNr = deutsch.liednummer2026 ? ` (Nr. ${deutsch.liednummer2026})` : '';
+                items.push(
+                    songItem(
+                        l,
+                        `Kategorien ≠ „${deutsch.titel || 'dt. Fassung'}“${dtNr} – ${teile.join('; ')}`,
+                    ),
+                );
+            });
+            return result(
+                items.length === 0,
+                'warning',
+                items.length === 0
+                    ? 'Alle Liedfassungen tragen dieselben Kategorien wie das deutsche Lied.'
+                    : `${items.length} Liedfassung(en) mit abweichenden Kategorien zur deutschen Fassung.`,
                 items,
             );
         },

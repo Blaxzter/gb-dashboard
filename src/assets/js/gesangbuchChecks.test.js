@@ -484,3 +484,64 @@ describe('Check „Titel stimmt mit dem Anfang der 1. Strophe überein“ (Issue
         expect(r.items.map((i) => i.id)).toEqual([1, 2]);
     });
 });
+
+describe('Check „Liedfassungen tragen dieselben Kategorien“ (Issue #124)', () => {
+    const run = (lieder) => runChecks(lieder).find((c) => c.id === 'liedfassung-kategorien');
+    const kat = (id, name) => ({ kategorie_id: id, kategorie_name: { id, name } });
+    const LOB = kat(1, 'Loblied');
+    const TROST = kat(2, 'Trost');
+    const SPRACHE = kat(99, 'Andere Sprache');
+    const deutsch = (kategories) => ({
+        id: 1,
+        titel: 'Großer Gott',
+        liednummer2026: '12',
+        status: 'accepted',
+        kategories,
+    });
+    const englisch = (kategories, extra = {}) => ({
+        id: 2,
+        titel: 'Holy God',
+        liednummer2026: '12',
+        status: 'accepted',
+        deutscheLiedfassung: 1,
+        kategories,
+        ...extra,
+    });
+
+    it('ok bei gleichen Kategorien, „Andere Sprache“ wird ignoriert', () => {
+        const r = run([deutsch([LOB, TROST]), englisch([TROST, LOB, SPRACHE])]);
+        expect(r.status).toBe('ok');
+        expect(r.items).toEqual([]);
+    });
+
+    it('meldet Kategorien, die nur an einer der beiden Fassungen stehen', () => {
+        const r = run([deutsch([LOB, TROST]), englisch([LOB, SPRACHE, kat(3, 'Abendlied')])]);
+        expect(r.status).toBe('warning');
+        expect(r.items).toHaveLength(1);
+        expect(r.items[0].id).toBe(2);
+        expect(r.items[0].detail).toBe(
+            'Kategorien ≠ „Großer Gott“ (Nr. 12) – nur hier: Abendlied; nur deutsch: Trost',
+        );
+    });
+
+    it('meldet fehlende Kategorien auch, wenn die Fassung gar keine hat', () => {
+        const r = run([deutsch([LOB]), englisch(undefined)]);
+        expect(r.items.map((i) => i.detail)).toEqual([
+            'Kategorien ≠ „Großer Gott“ (Nr. 12) – nur deutsch: Loblied',
+        ]);
+    });
+
+    it('ignoriert nicht genommene Fassungen und Lieder ohne deutsche Fassung', () => {
+        const r = run([
+            deutsch([LOB]),
+            englisch([TROST], { status: 'draft' }),
+            { id: 3, titel: 'Ohne Bezug', status: 'accepted', kategories: [TROST] },
+        ]);
+        expect(r.status).toBe('ok');
+    });
+
+    it('akzeptiert die Referenz als Objekt', () => {
+        const r = run([deutsch([LOB]), englisch([TROST], { deutscheLiedfassung: { id: 1 } })]);
+        expect(r.count).toBe(1);
+    });
+});
