@@ -132,7 +132,16 @@ async function analyse() {
         if (pdf_kind.value === 'inhaltsverzeichnis') {
             const result = await extractIvzEntries(pdf);
             extracted.value = result;
-            checks.value = compareIvzPdf(result, alle_lieder.value);
+            // Inhaltsverzeichnis-Kategorien fürs Kategorie-Verzeichnis. loadData
+            // lädt sie nur nebenbei (nicht abgewartet) – hier sicherstellen.
+            if (!store.kategorie_inhaltsverzeichnisse.length) {
+                await store.loadKategorieInhaltsverzeichnis();
+            }
+            checks.value = compareIvzPdf(
+                result,
+                alle_lieder.value,
+                store.kategorie_inhaltsverzeichnisse,
+            );
             processing.value = false;
         } else {
             const result = await extractPdfSongs(pdf);
@@ -350,14 +359,20 @@ function openSong(id) {
                         gedruckt ist. Der
                         <strong>Text der 1. Strophe</strong>
                         steht als Bild unter den Noten und lässt sich nicht Wort für Wort prüfen.
-                        Zusätzliche Vorspann-/Leerseiten werden automatisch übersprungen.
+                        Läuft ein Lied auf die nächste Seite um, wird die dort grau wiederholte
+                        Lied-/Choralbuchnummer als Fortsetzung erkannt und geprüft. Zusätzliche
+                        Vorspann-/Leerseiten werden automatisch übersprungen.
                     </li>
                     <li>
                         <strong>Inhaltsverzeichnis</strong>
                         (ABC) – Schreibweise jedes Titels gegen die Datenbank sowie Reihenfolge und
                         Vollständigkeit: jedes genommene Lied genau einmal, Liednummern aufsteigend.
                         Umbrochene Titel werden zusammengefügt, fremdsprachige Fassungen mit ihrem
-                        eigenen Titel geprüft.
+                        eigenen Titel geprüft. Das anschließende Verzeichnis
+                        <strong>nach Kategorien</strong>
+                        wird gegen die Inhaltsverzeichnis-Kategorien der Datenbank geprüft:
+                        Überschriften und ihre Reihenfolge, welche Lieder darunter stehen, Titel und
+                        aufsteigende Nummern je Kategorie.
                     </li>
                 </ul>
 

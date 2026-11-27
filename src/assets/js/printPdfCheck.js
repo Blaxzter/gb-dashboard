@@ -243,6 +243,100 @@ async function extractPageItems(page) {
     };
 }
 
+// --- Satzfarbe der Liednummer ---------------------------------------------
+//
+// Läuft ein Lied auf die Folgeseite um, steht dort seit November 2026 die
+// Lied- und Choralbuchnummer noch einmal – in Grau statt im Schwarz der
+// Liednummer (Seite 198: „135" / „86" für „Ein neuer Tag beginnt"). Der
+// Text-Layer kennt keine Farbe, die steht nur im Content-Stream. Deshalb hier
+// den Operator-Strom durchgehen, die Füllfarbe mitführen (inkl. save/restore)
+// und je showText festhalten, welcher Text in welcher Farbe gezeichnet wurde.
+
+// pdf.js 2.9 liefert die Füllfarbe als [r, g, b] (0–255), neuere Versionen als
+// Hex-String – beides in [r, g, b] umrechnen.
+function rgbOf(args) {
+    const a = args?.[0];
+    if (typeof a === 'string' && /^#[0-9a-f]{6}$/i.test(a)) {
+        return [1, 3, 5].map((i) => parseInt(a.slice(i, i + 2), 16));
+    }
+    if (args && args.length >= 3 && [0, 1, 2].every((i) => typeof args[i] === 'number')) {
+        return [args[0], args[1], args[2]];
+    }
+    return null;
+}
+
+// Grau = unbunt und deutlich heller als die Satzfarbe der Liednummer (Schwarz
+// ist im Druck ein sattes Dunkelgrau, rund 44/46/53; das Grau 155/156/159).
+export function isGreyColor(rgb) {
+    if (!rgb) return null;
+    const lo = Math.min(...rgb);
+    const hi = Math.max(...rgb);
+    return hi - lo <= 40 && lo >= 100 && hi <= 235;
+}
+
+// Liste der gezeichneten Texte einer Seite in Content-Stream-Reihenfolge:
+// [{ str, rgb }]. null, wenn die Seite keinen Operator-Strom liefert (Tests,
+// fremde PDF-Objekte) – dann bleibt die Farbe unbekannt.
+async function textRunColors(page) {
+    if (typeof page.getOperatorList !== 'function') return null;
+    let ops;
+    try {
+        ops = await page.getOperatorList();
+    } catch {
+        return null;
+    }
+    const runs = [];
+    const stack = [];
+    let fill = [0, 0, 0];
+    for (let i = 0; i < ops.fnArray.length; i++) {
+        const fn = ops.fnArray[i];
+        const args = ops.argsArray[i];
+        if (fn === OPS.save) stack.push(fill);
+        else if (fn === OPS.restore) fill = stack.pop() || fill;
+        else if (fn === OPS.setFillRGBColor) fill = rgbOf(args) || fill;
+        else if (fn === OPS.showText) {
+            const glyphs = Array.isArray(args?.[0]) ? args[0] : [];
+            const str = glyphs
+                .map((g) => (g && typeof g === 'object' ? g.unicode || '' : ''))
+                .join('');
+            if (str.trim()) runs.push({ str: str.trim(), rgb: fill });
+        }
+    }
+    return runs;
+}
+
+// Die Operator-Ids aus pdf.js' OPS-Tabelle, die textRunColors braucht. Die
+// PDF kommt aus vue-pdf-embed (eigene pdf.js-Instanz) – statt dafür eine
+// zweite pdf.js zu laden, stehen die Ids hier fest. Sie sind seit pdf.js 1.x
+// unverändert (die Tabelle wird nur hinten erweitert).
+const OPS = { save: 10, restore: 11, showText: 44, setFillRGBColor: 59 };
+
+// Zahl-Items (Lied-/Choralbuchnummer-Kandidaten) mit `grey` (true/false)
+// versehen. Zugeordnet wird über den Text: Das k-te Item mit Text „135" ist der
+// k-te showText mit „135" – Text-Layer und Operator-Strom laufen beide in
+// Content-Stream-Reihenfolge. Passt die Anzahl nicht zusammen, bleibt die
+// Farbe dieser Zahl unbekannt (`grey` undefiniert), statt zu raten.
+async function annotateNumberColors(page, numberItems) {
+    if (!numberItems.length) return;
+    const runs = await textRunColors(page);
+    if (!runs) return;
+    const byStr = new Map();
+    for (const r of runs) {
+        if (!byStr.has(r.str)) byStr.set(r.str, []);
+        byStr.get(r.str).push(r);
+    }
+    const seen = new Map();
+    for (const it of numberItems) {
+        const s = it.str.trim();
+        const list = byStr.get(s) || [];
+        const sameStr = numberItems.filter((i) => i.str.trim() === s).length;
+        if (list.length !== sameStr) continue;
+        const k = seen.get(s) || 0;
+        seen.set(s, k + 1);
+        it.grey = isGreyColor(list[k].rgb);
+    }
+}
+
 // Text neben der Seite, der zu einem FREMDEN Notensatz gehört. Die Einzelseiten
 // werden aus Doppelseiten exportiert; im Text-Layer steht dann oft der komplette
 // Notensatz der Nachbarseite – vollständig neben der Seite (Seite 11: alle 58
@@ -373,17 +467,34 @@ export function detectNumbers(items, pageHeight, sizeHint) {
     });
     const coveredItems = covered.map((c) => c.item);
     const nums = candidates.filter((i) => !coveredItems.includes(i));
-    const numberItem = nums
+    const large = nums
         .filter((i) => i.size >= sizeHint * 1.4)
-        .sort((a, b) => b.size - a.size || a.yTop - b.yTop)[0];
-    if (!numberItem) return { numberItem: null, choralItem: null, covered };
-    // Kandidaten: gleiche Randspalte, direkt unter der Liednummer, kleiner als
-    // sie – aber nicht winzig (Choralbuchnummer 11 pt zu Liednummer 20 pt,
-    // Notensatz-Ziffern rund 6 pt). Der nächstliegende gewinnt.
+        .sort((a, b) => b.size - a.size || a.yTop - b.yTop);
+    // Nur Zahlen im Grad der Liednummer. Auf Seiten mit kaum Fließtext liegt
+    // sizeHint niedrig, und die (immer graue) Choralbuchnummer ginge sonst als
+    // „große graue Zahl" = Wiederholung durch (Seite 642: „219" unter „453").
+    const big = large.filter((i) => i.size >= large[0].size * 0.8);
+    // Graue Nummer = Wiederholung auf der Folgeseite eines umbrochenen Liedes
+    // (siehe annotateNumberColors), keine Liednummer. Ohne Farbinformation
+    // (`grey` undefiniert) gilt jede große Zahl als Liednummer – extractPdfSongs
+    // erkennt die Wiederholung dann an der Nummer selbst.
+    const numberItem = big.find((i) => i.grey !== true) || null;
+    const contItem = big.find((i) => i.grey === true) || null;
+    const taken = [numberItem, contItem];
+    const choralItem = numberItem ? choralBelow(numberItem, nums, taken) : null;
+    const contChoralItem = contItem ? choralBelow(contItem, nums, [...taken, choralItem]) : null;
+    return { numberItem, choralItem, contItem, contChoralItem, covered };
+}
+
+// Die Choralbuchnummer zu einer Liednummer. Kandidaten: gleiche Randspalte,
+// direkt unter der Liednummer, kleiner als sie – aber nicht winzig
+// (Choralbuchnummer 11 pt zu Liednummer 20 pt, Notensatz-Ziffern rund 6 pt).
+// Der nächstliegende gewinnt.
+function choralBelow(numberItem, nums, exclude) {
     const below = nums
         .filter(
             (i) =>
-                i !== numberItem &&
+                !exclude.includes(i) &&
                 i.size < numberItem.size &&
                 i.size >= numberItem.size * 0.4 &&
                 Math.abs(i.x - numberItem.x) < 40 &&
@@ -393,8 +504,7 @@ export function detectNumbers(items, pageHeight, sizeHint) {
         .sort((a, b) => a.yTop - b.yTop);
     // Schrift der Liednummer bevorzugt; sonst der nächstliegende Kandidat,
     // damit ein anderer Satz der Nummern die Erkennung nicht ganz verliert.
-    const choralItem = below.find((i) => i.font === numberItem.font) || below[0] || null;
-    return { numberItem, choralItem, covered };
+    return below.find((i) => i.font === numberItem.font) || below[0] || null;
 }
 
 // Items zu Zeilen gruppieren (nach yTop mit Toleranz), innerhalb der Zeile nach x
@@ -604,8 +714,65 @@ export async function extractPdfSongs(pdfDoc) {
         if (pageTextSize) bodyTextSize = pageTextSize;
         const sizeHint = pageTextSize || bodyTextSize || median(items.map((i) => i.size));
 
-        // Liednummer (groß) und Choralbuchnummer (kleiner, darunter).
-        const { numberItem, choralItem, covered } = detectNumbers(items, height, sizeHint);
+        // Ist das laufende Lied noch offen (ohne Fußzeile), kann diese Seite seine
+        // Fortsetzung sein – mit grau wiederholter Lied-/Choralbuchnummer.
+        const curOpen = !!cur && !cur.lines.some(isFooterLine);
+
+        // Die Farbe der Nummern (grau = Wiederholung) steht nur im Operator-Strom,
+        // und der kostet einen zweiten Durchlauf je Seite. Gelesen wird er nur,
+        // wo eine Wiederholung überhaupt in Frage kommt: Das laufende Lied ist
+        // noch offen, oder eine große Zahl trägt seine Nummer.
+        const numItems = items.filter((i) => /^\d{1,3}[a-zA-Z]?$/.test(i.str.trim()));
+        const bigNums = numItems.filter((i) => i.size >= sizeHint * 1.4);
+        if (
+            cur &&
+            bigNums.length &&
+            (curOpen || bigNums.some((i) => i.str.trim() === cur.nummer))
+        ) {
+            await annotateNumberColors(page, numItems);
+        }
+
+        // Liednummer (groß) und Choralbuchnummer (kleiner, darunter); dazu die
+        // grau wiederholte Nummer eines umbrochenen Liedes.
+        let { numberItem, choralItem, contItem, contChoralItem, covered } = detectNumbers(
+            items,
+            height,
+            sizeHint,
+        );
+        // Ohne lesbare Farbe – oder schwarz statt grau gesetzt – ist die
+        // Wiederholung nur an der Nummer zu erkennen: Sie trägt die Nummer des
+        // Liedes, das noch offen ist, und steht im Seitenkopf. Steht darüber
+        // noch Text, ist das der Überhang des offenen Liedes und die Nummer
+        // gehört der fremdsprachigen Fassung, die darunter beginnt (Seite 504:
+        // Ende von „Lobe den Herren", darunter „350" für „Praise to the Lord").
+        // Und eine Seite mit Notensatz ist ein Liedanfang (die Fassung beginnt
+        // mit ihren Noten), keine Folgeseite mit Strophentext.
+        const textAbove = (n) =>
+            items.some((i) => i !== n && /\p{L}/u.test(i.str) && i.yTop < n.yTop - 2);
+        if (
+            !contItem &&
+            numberItem &&
+            curOpen &&
+            !musicCount &&
+            numberItem.str.trim() === cur.nummer &&
+            !textAbove(numberItem)
+        ) {
+            contItem = numberItem;
+            contChoralItem = choralItem;
+            numberItem = null;
+            choralItem = null;
+        }
+        const contMark = contItem
+            ? {
+                  page: p,
+                  nummer: contItem.str.trim(),
+                  choralnummer: contChoralItem ? contChoralItem.str.trim() : '',
+                  // true/false: Farbe gelesen; null: unbekannt. Nur die Liednummer
+                  // zählt – die Choralbuchnummer ist auch am Liedanfang grau.
+                  grey: contItem.grey ?? null,
+                  box: { page: p, rect: bboxOfItems([contItem, contChoralItem].filter(Boolean)) },
+              }
+            : null;
         if (covered.length) {
             coveredNumbers.push({
                 page: p,
@@ -621,7 +788,13 @@ export async function extractPdfSongs(pdfDoc) {
         // eigener Schrift) – erst danach den Notensatz-Text aussortieren. Verdeckte
         // alte Nummern gehören ebenso wenig zum Text des Liedes.
         const remove = new Set(
-            [numberItem, choralItem, ...covered.map((c) => c.item)].filter(Boolean),
+            [
+                numberItem,
+                choralItem,
+                contItem,
+                contChoralItem,
+                ...covered.map((c) => c.item),
+            ].filter(Boolean),
         );
         const bodyItems = dropNotationItems(
             remove.size ? items.filter((i) => !remove.has(i)) : items,
@@ -659,8 +832,17 @@ export async function extractPdfSongs(pdfDoc) {
         // nummernlose Notenseite ist ein neues Lied mit fehlender Nummer (Seite
         // 144) – das bleibt ein Befund. Dieselbe Unterscheidung trifft die
         // Übernahme des Strophenüberhangs weiter unten schon.
-        const continuesSong = !numberItem && !!cur && !cur.lines.some(isFooterLine);
+        //
+        // Die grau wiederholte Nummer (contMark) sagt es ausdrücklich: Diese
+        // Seite setzt das laufende Lied fort.
+        const continuesSong = !numberItem && !!cur && (curOpen || !!contMark);
         const startsSong = !!numberItem || (musicCount > 0 && !continuesSong);
+        // Die Wiederholung gehört zum laufenden Lied – auch wenn auf derselben
+        // Seite darunter schon das nächste beginnt.
+        if (contMark && cur) {
+            cur.continuations.push(contMark);
+            if (!cur.pages.includes(p)) cur.pages.push(p);
+        }
 
         if (startsSong) {
             // Läuft der Strophenblock des vorherigen Liedes über, stehen seine
@@ -675,7 +857,7 @@ export async function extractPdfSongs(pdfDoc) {
             if (cur && blockTop != null && !cur.lines.some(isFooterLine)) {
                 const spill = lines.filter((l) => l.yTop < blockTop);
                 if (spill.length) {
-                    cur.pages.push(p);
+                    if (!cur.pages.includes(p)) cur.pages.push(p);
                     cur.lines.push(...spill); // Reihenfolge bleibt Lesereihenfolge
                     lines = lines.filter((l) => l.yTop >= blockTop);
                 }
@@ -693,10 +875,11 @@ export async function extractPdfSongs(pdfDoc) {
                 // Die Sprach-Überschrift steht im Kopf der Seite, auf der das
                 // Lied beginnt – sie gehört zum neuen Lied, nicht zum Überhang.
                 languageLabels,
+                continuations: [],
                 pageWidth: width,
             };
             songs.push(cur);
-        } else if (cur && cur.lines.some(isFooterLine)) {
+        } else if (cur && !contMark && cur.lines.some(isFooterLine)) {
             // Weder Liednummer noch Notensatz, und das laufende Lied ist mit
             // seiner Fußzeile schon abgeschlossen: Diese Seite gehört zu keinem
             // Lied. Im Druck ist das der Nachspann hinter dem letzten Lied
@@ -711,7 +894,7 @@ export async function extractPdfSongs(pdfDoc) {
             const carry =
                 cur.pages[cur.pages.length - 1] === p - 1 ? footerCarryOver(cur.lines, lines) : [];
             if (carry.length) {
-                cur.pages.push(p);
+                if (!cur.pages.includes(p)) cur.pages.push(p);
                 cur.lines.push(...carry);
             }
             const rest = lines.slice(carry.length);
@@ -726,7 +909,7 @@ export async function extractPdfSongs(pdfDoc) {
         } else if (cur) {
             // Fortsetzungsseite eines mehrseitigen Liedes – entweder reiner
             // Strophentext oder die zweite Seite eines langen Notensatzes.
-            cur.pages.push(p);
+            if (!cur.pages.includes(p)) cur.pages.push(p);
             cur.lines.push(...lines);
             cur.placements.push(...placements);
             cur.languageLabels.push(...languageLabels);
@@ -1494,6 +1677,21 @@ export function comparePrintPdf(extracted, dbSongs) {
         ),
     );
 
+    const continuation = continuationFindings(pdfSongs, recognized);
+    checks.push(
+        makeCheck(
+            'continuation-number',
+            CAT_COMPLETE,
+            'Liednummer auf der Folgeseite',
+            'Läuft ein Lied auf die nächste Seite um, steht dort die Lied- und Choralbuchnummer noch einmal – in Grau. Geprüft wird, dass diese Wiederholung die Nummern des Liedes trägt und grau gesetzt ist (die Liednummer am Liedanfang ist schwarz).',
+            continuation,
+            {
+                okSummary: 'Alle wiederholten Nummern auf Folgeseiten stimmen',
+                problemSummary: (i) => `${i.length} Auffälligkeit(en) bei wiederholten Nummern`,
+            },
+        ),
+    );
+
     if (allUnderNotes.length) {
         checks.push(
             makeCheck(
@@ -1522,6 +1720,44 @@ export function comparePrintPdf(extracted, dbSongs) {
     assignItemFingerprints(checks);
 
     return checks;
+}
+
+// Befunde zu den grau wiederholten Nummern auf Folgeseiten (siehe
+// annotateNumberColors / extractPdfSongs): falsche Lied- oder Choralbuchnummer
+// und schwarz statt grau gesetzt.
+function continuationFindings(pdfSongs, recognized) {
+    const out = [];
+    for (const ps of pdfSongs) {
+        const rec = recognized.find((r) => r.loc === ps.numberBox);
+        const title = rec?.title && rec.title !== '—' ? rec.title : `Lied ${ps.nummer ?? '—'}`;
+        for (const c of ps.continuations || []) {
+            const base = { id: rec?.id ?? null, nummer: ps.nummer, title, loc: c.box };
+            if (ps.nummer && c.nummer !== ps.nummer) {
+                out.push({
+                    ...base,
+                    sev: 'error',
+                    detail: `Seite ${c.page}: Folgeseite trägt die Liednummer ${c.nummer}, das Lied hat ${ps.nummer}`,
+                });
+            }
+            if ((c.choralnummer || ps.choralnummer) && c.choralnummer !== ps.choralnummer) {
+                out.push({
+                    ...base,
+                    sev: 'error',
+                    detail: c.choralnummer
+                        ? `Seite ${c.page}: Folgeseite trägt die Choralbuchnummer ${c.choralnummer}, am Liedanfang steht ${ps.choralnummer || 'keine'}`
+                        : `Seite ${c.page}: Auf der Folgeseite fehlt die Choralbuchnummer ${ps.choralnummer}`,
+                });
+            }
+            if (c.grey === false) {
+                out.push({
+                    ...base,
+                    sev: 'error',
+                    detail: `Seite ${c.page}: Die wiederholte Liednummer ${c.nummer} ist schwarz statt grau gesetzt`,
+                });
+            }
+        }
+    }
+    return out;
 }
 
 // Jedem Befund-Item einen stabilen Fingerprint geben (für „Bestätigt"). Auch von

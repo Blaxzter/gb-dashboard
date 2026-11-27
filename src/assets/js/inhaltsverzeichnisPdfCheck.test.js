@@ -455,3 +455,216 @@ describe('compareIvzPdf (Kursivsatz)', () => {
         expect(check.items).toEqual([]);
     });
 });
+
+// --- Zweites Verzeichnis: nach Kategorien -----------------------------------
+
+describe('Kategorie-Verzeichnis', () => {
+    // Überschrift in Versalien im Titelfeld (ohne Nummer), wie Seite 13.
+    const ueberschrift = (text, { col = 0, row = 0 } = {}) => [
+        { str: text, x: TITLE_X[col], yTop: 50.4 + row * ROW_STEP },
+    ];
+    const zeilen = (paare, { col = 0, from = 0 } = {}) =>
+        paare.flatMap(([nummer, titel], i) => zeile(nummer, titel, { col, row: from + i }));
+
+    const kat = (id, name) => ({ kategorie_id: id, kategorie_name: { id, name } });
+    const dbLieder = [
+        ...fuellLieder,
+        lied(1, 1, 'Abend wird es wieder', { kategories: [kat(10, 'Abendlied')] }),
+        lied(2, 6, 'Advent will es nun werden', { kategories: [kat(11, 'Advent')] }),
+        lied(3, 9, 'Alle Jahre wieder', {
+            kategories: [kat(11, 'Advent'), kat(12, 'Heiligabend / Weihnachten')],
+        }),
+    ];
+    const tocs = [
+        { id: 1, name: 'Advent', sortierung: 1, kategorien: [{ kategorie_id: 11 }] },
+        { id: 2, name: 'Heiligabend', sortierung: 2, kategorien: [{ kategorie_id: 12 }] },
+        { id: 3, name: 'Abend', sortierung: 3, kategorien: [{ kategorie_id: 10 }] },
+    ];
+
+    // Seite 1: Titelblatt ABC, Seite 2: ABC-Einträge, Seite 3: Titelblatt
+    // Kategorien, Seite 4: Kategorien.
+    const abc = [
+        [{ str: 'INHALTSVERZEICHNIS', x: 481.6, yTop: 50.4 }],
+        spalte(
+            [
+                [1, 'Abend wird es wieder'],
+                [6, 'Advent will es nun werden'],
+                [9, 'Alle Jahre wieder'],
+            ],
+            0,
+        ),
+        [
+            { str: 'INHALTSVERZEICHNIS', x: 481.6, yTop: 50.4 },
+            { str: 'Kategorien', x: 530, yTop: 76.4 },
+        ],
+    ];
+    // Die rechte Nummernspalte braucht ein paar Nummern, damit sie als Spalte
+    // erkannt wird – auf der ABC-Seite, sonst landeten sie unter der letzten
+    // Kategorie.
+    abc[1] = [...abc[1], ...spalte(FUELL, 1)];
+    const katSeite = (linkeSpalte) => [...abc, linkeSpalte];
+
+    it('zerlegt Titelblätter, Überschriften und Einträge nach Teil', async () => {
+        const seite = [
+            ...ueberschrift('ADVENT', { row: 0 }),
+            ...zeilen(
+                [
+                    [6, 'Advent will es nun werden'],
+                    [9, 'Alle Jahre wieder'],
+                ],
+                { from: 2 },
+            ),
+            ...ueberschrift('SAKRAMENT DES STERBENS', { row: 5 }),
+            ...ueberschrift('UND ABSCHIEDSFEIER', { row: 6 }),
+            ...zeilen([[1, 'Abend wird es wieder']], { from: 8 }),
+            ...ueberschrift('EDITORISCHE NOTIZ', { row: 11 }),
+            ...zeile(null, 'Das Gesangbuch enthält auch Texte', { row: 12 }),
+        ];
+        const ex = await extractIvzEntries(fakePdf(katSeite(seite)));
+        expect(ex.kategorien.map((k) => [k.name, k.count])).toEqual([
+            ['ADVENT', 2],
+            ['SAKRAMENT DES STERBENS UND ABSCHIEDSFEIER', 1],
+        ]);
+        const katEntries = ex.entries.filter((e) => e.section === 'kategorie');
+        expect(katEntries.map((e) => [e.kategorie, e.nummer])).toEqual([
+            ['ADVENT', '6'],
+            ['ADVENT', '9'],
+            ['SAKRAMENT DES STERBENS UND ABSCHIEDSFEIER', '1'],
+        ]);
+        // Der ABC-Teil bleibt unberührt.
+        expect(ex.entries.filter((e) => e.section === 'abc')).toHaveLength(8);
+        // Zwischentitel ohne Einträge (Nachspann) gelten als übersprungen.
+        expect(ex.skipped.map((s) => s.text)).toEqual(
+            expect.arrayContaining([
+                'Kategorien',
+                'EDITORISCHE NOTIZ',
+                'Das Gesangbuch enthält auch Texte',
+            ]),
+        );
+        // Die Überschrift hängt nicht als Fortsetzung am Titel davor.
+        expect(katEntries[1].titel).toBe('Alle Jahre wieder');
+    });
+
+    const run = async (seite, withTocs = tocs) => {
+        const checks = compareIvzPdf(
+            await extractIvzEntries(fakePdf(katSeite(seite))),
+            dbLieder,
+            withTocs,
+        );
+        return (id) => checks.find((c) => c.id === id);
+    };
+
+    it('meldet nichts, wenn Überschriften und Lieder zur DB passen', async () => {
+        const check = await run([
+            ...ueberschrift('ADVENT', { row: 0 }),
+            ...zeilen(
+                [
+                    [6, 'Advent will es nun werden'],
+                    [9, 'Alle Jahre wieder'],
+                ],
+                { from: 1 },
+            ),
+            ...ueberschrift('HEILIGABEND', { row: 4 }),
+            ...zeilen([[9, 'Alle Jahre wieder']], { from: 5 }),
+            ...ueberschrift('ABEND', { row: 7 }),
+            ...zeilen([[1, 'Abend wird es wieder']], { from: 8 }),
+        ]);
+        for (const id of [
+            'ivz-kat-headings',
+            'ivz-kat-members',
+            'ivz-kat-order',
+            'ivz-kat-title',
+        ]) {
+            expect(check(id).items).toEqual([]);
+        }
+        // Der ABC-Teil zählt die Kategorie-Einträge nicht als Duplikate.
+        expect(check('ivz-duplicates').items).toEqual([]);
+        expect(check('ivz-order').items).toEqual([]);
+    });
+
+    it('meldet fehlende und falsch eingeordnete Lieder, Reihenfolge und Überschriften', async () => {
+        const check = await run([
+            ...ueberschrift('HEILIGABEND', { row: 0 }),
+            ...zeilen(
+                [
+                    [9, 'Alle Jahre wieder'],
+                    [6, 'Advent will es nun werden'],
+                ],
+                { from: 1 },
+            ),
+            ...ueberschrift('ADVENT', { row: 4 }),
+            ...zeilen([[6, 'Advent will es nun werden']], { from: 5 }),
+            ...ueberschrift('OSTERN', { row: 7 }),
+            ...zeilen([[1, 'Abend wird es wieder']], { from: 8 }),
+        ]);
+        expect(check('ivz-kat-members').items.map((i) => i.detail)).toEqual([
+            'Steht unter HEILIGABEND, gehört laut Datenbank nicht in diese Kategorie',
+            'Fehlt unter ADVENT (Seite 4) – laut Datenbank in dieser Kategorie',
+        ]);
+        expect(check('ivz-kat-order').items.map((i) => i.title)).toEqual([
+            'Nr. 6 steht nach Nr. 9',
+        ]);
+        expect(check('ivz-kat-headings').items.map((i) => [i.title, i.detail])).toEqual([
+            [
+                'OSTERN',
+                'Seite 4: Keine Inhaltsverzeichnis-Kategorie dieses Namens in der Datenbank',
+            ],
+            [
+                'ADVENT',
+                'Seite 4: Steht hinter „HEILIGABEND", gehört laut Sortierung der Inhaltsverzeichnis-Kategorien davor',
+            ],
+            ['Abend', 'Kategorie fehlt im Inhaltsverzeichnis (1 genommene Lieder)'],
+        ]);
+    });
+
+    it('prüft Überschriften und Zugehörigkeit nicht ohne Inhaltsverzeichnis-Kategorien', async () => {
+        const check = await run(
+            [
+                ...ueberschrift('ADVENT', { row: 0 }),
+                ...zeilen(
+                    [
+                        [6, 'Advent will es nun werden'],
+                        [9, 'Alle Jahre wieder'],
+                    ],
+                    { from: 1 },
+                ),
+            ],
+            [],
+        );
+        expect(check('ivz-kat-headings').status).toBe('info');
+        expect(check('ivz-kat-members').status).toBe('info');
+        expect(check('ivz-kat-members').items).toEqual([]);
+    });
+});
+
+describe('Liednummern rechtsbündig', () => {
+    it('meldet eine linksbündig gesetzte Spalte (Seite 14)', async () => {
+        // Alle Nummern beginnen bei derselben x-Position – sichtbar wird es nur
+        // an der kürzeren „15", die sonst sogar ganz verloren ging.
+        const links = (nummer, titel, row) => [
+            { str: String(nummer), x: 40, yTop: 50.4 + row * ROW_STEP },
+            { str: titel, x: TITLE_X[0], yTop: 50.4 + row * ROW_STEP },
+        ];
+        const seite = [
+            ...links(15, 'Altes macht Gott neu', 0),
+            ...links(123, 'Ein feste Burg ist unser Gott', 1),
+            ...links(146, 'Einmal wird die Liebe siegen', 2),
+            ...links(156, 'Es ändert sich alles', 3),
+            ...links(188, 'Geist des Herrn', 4),
+            ...links(211, 'Gott verwandelt leise', 5),
+            ...spalte(FUELL, 1),
+        ];
+        const ex = await extractIvzEntries(fakePdf([seite]));
+        expect(ex.entries.map((e) => e.nummer)).toContain('15');
+        expect(ex.alignment).toMatchObject([
+            { page: 1, kind: 'left', nummern: ['15', '123', '146', '156', '188', '211'] },
+        ]);
+    });
+
+    it('meldet nichts bei rechtsbündigen Nummern', async () => {
+        const ex = await extractIvzEntries(
+            fakePdf([spalte([[7, 'All unser Leben'], [10, 'Alle meine Last'], ...FUELL], 0)]),
+        );
+        expect(ex.alignment).toEqual([]);
+    });
+});

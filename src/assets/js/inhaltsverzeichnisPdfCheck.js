@@ -30,6 +30,7 @@
 
 import { resolveLiednummer2026, similarity } from '@/assets/js/utils';
 import { isGenommen } from '@/assets/js/gesangbuchChecks';
+import { groupByTocKategorie } from '@/assets/js/ivzKategorien';
 import {
     assignItemFingerprints,
     bboxOfItems,
@@ -249,13 +250,37 @@ export async function extractIvzEntries(pdfDoc) {
     const columns = detectColumns(perPage);
     const entries = [];
     const skipped = [];
+    const headings = [];
+    const alignment = []; // Spalten, deren Nummern nicht rechtsbündig stehen
     let cur = null;
+    // Teil des Verzeichnisses: 'abc' (alphabetisch) oder 'kategorie'; dazu die
+    // laufende Kategorie-Überschrift. Eine Überschrift kann über zwei Zeilen
+    // gehen („KIRCHENTAG UND GEBURTSTAG / JOSEPH WEISSENBERGS").
+    let section = 'abc';
+    let heading = null;
 
     // Spalten je Seite; Seiten ohne Nummer erben die Lage der vorletzten Seite
     // (gleiche Seitenparität bei gespiegeltem Satzspiegel).
     const colsByPage = [];
 
     for (let p = 1; p <= pageCount; p++) {
+        // Zwischentitel-Seite („INHALTSVERZEICHNIS / Kategorien"): keine
+        // einzige Nummer, aber das Wort „Inhaltsverzeichnis". Sie leitet einen
+        // Teil ein – seit November 2026 folgt dem alphabetischen Verzeichnis ein
+        // zweites nach Kategorien.
+        const pageText = perPage[p - 1].map((i) => i.str).join(' ');
+        const hasNumbers = perPage[p - 1].some((i) => NUM_RE.test(i.str.trim()));
+        if (!hasNumbers && /inhaltsverzeichnis/i.test(pageText)) {
+            section = /kategorie/i.test(pageText) ? 'kategorie' : 'abc';
+            heading = null;
+            cur = null;
+            for (const row of groupRows(perPage[p - 1])) {
+                skipped.push({ page: p, text: rowText(row.items) });
+            }
+            colsByPage[p - 1] = colsByPage[p - 3] || columns;
+            continue;
+        }
+
         const pageCols = pageColumns(columns, perPage[p - 1], colsByPage[p - 3] || columns);
         colsByPage[p - 1] = pageCols;
         // Was links der ersten Spalte steht, gehört zu keinem Eintrag (Kolumnen-
@@ -271,14 +296,48 @@ export async function extractIvzEntries(pdfDoc) {
         // Lesereihenfolge: erst die linke Spalte ganz, dann die rechte.
         for (const col of pageCols) {
             const colItems = perPage[p - 1].filter((i) => i.x >= col.left && i.x < col.end);
+            const colNumbers = []; // Nummern der Einträge dieser Spalte (Bündigkeit)
             for (const row of groupRows(colItems)) {
                 const first = row.items[0];
                 // Steht das erste Item rechtsbündig in der Nummernspalte, ist es
                 // die Liednummer – sonst beginnt die Zeile erst im Titelfeld.
-                const inNumberSlot = inNumberColumn(col, first.x + first.width);
-                const isNumber = inNumberSlot && NUM_RE.test(first.str.trim());
+                const edge = first.x + first.width;
+                const inNumberSlot = inNumberColumn(col, edge);
+                // Eine Zahl vorn in der Zeile, die schon vor der Nummernspalten-
+                // Kante endet, ist ebenfalls eine Liednummer – nur nicht rechts-
+                // bündig gesetzt (Seite 14, REFORMATIONSFEST: alle Nummern links-
+                // bündig, sichtbar an der „15"). Ohne diese Lesart fiel der
+                // Eintrag still unter „übersprungen".
+                const looseNumber =
+                    !inNumberSlot &&
+                    row.items.length > 1 &&
+                    edge < (col.min ?? col.right) - COL_TOL;
+                const isNumber = (inNumberSlot || looseNumber) && NUM_RE.test(first.str.trim());
+                const text = rowText(row.items);
 
-                if (isNumber && row.items.length > 1) {
+                if (!inNumberSlot && isHeadingText(text)) {
+                    // Kategorie-Überschrift (Versalien, ohne Nummer). Folgt sie
+                    // direkt auf eine Überschriftzeile ohne Einträge, ist sie
+                    // deren zweite Zeile.
+                    const prevRow = heading?.rows[heading.rows.length - 1];
+                    if (
+                        heading &&
+                        !heading.count &&
+                        prevRow.page === p &&
+                        row.yTop - prevRow.yTop < 2 * (first.size || 10)
+                    ) {
+                        heading.rows.push({ page: p, text, items: row.items, yTop: row.yTop });
+                    } else {
+                        heading = {
+                            page: p,
+                            rows: [{ page: p, text, items: row.items, yTop: row.yTop }],
+                            count: 0,
+                        };
+                        headings.push(heading);
+                    }
+                    section = 'kategorie';
+                    cur = null;
+                } else if (isNumber && row.items.length > 1) {
                     cur = {
                         nummer: first.str.trim(),
                         numberItem: first,
@@ -286,8 +345,12 @@ export async function extractIvzEntries(pdfDoc) {
                         numberBox: { page: p, rect: bboxOfItems([first]) },
                         rows: [{ page: p, text: rowText(row.items.slice(1)), items: row.items }],
                         titleItems: row.items.slice(1),
+                        section,
+                        heading: section === 'kategorie' ? heading : null,
                     };
+                    if (cur.heading) cur.heading.count++;
                     entries.push(cur);
+                    colNumbers.push({ item: first, nummer: cur.nummer });
                 } else if (!isNumber && !inNumberSlot && cur) {
                     // Fortsetzungszeile eines umbrochenen Titels.
                     cur.rows.push({ page: p, text: rowText(row.items), items: row.items });
@@ -296,11 +359,35 @@ export async function extractIvzEntries(pdfDoc) {
                     skipped.push({ page: p, text: rowText(row.items) });
                 }
             }
+            const off = numberAlignment(colNumbers);
+            if (off) alignment.push({ page: p, ...off, box: { page: p, rect: off.rect } });
         }
     }
 
+    // Überschriften ohne einen einzigen Eintrag sind keine Kategorien, sondern
+    // Zwischentitel des Nachspanns („EDITORISCHE NOTIZ", „GOTT IST LIEBE") –
+    // wie die übrigen Zeilen ohne Nummer als übersprungen melden.
+    const kategorien = [];
+    for (const h of headings) {
+        h.name = h.rows
+            .map((r) => r.text.trim())
+            .join(' ')
+            .replace(/\s+/g, ' ');
+        h.box = boxOfRows(h.rows);
+        if (h.count) {
+            h.index = kategorien.length;
+            kategorien.push(h);
+        } else {
+            skipped.push({ page: h.page, text: h.name });
+        }
+    }
+    skipped.sort((a, b) => a.page - b.page);
+
     entries.forEach((e, i) => {
         e.index = i; // Lesereihenfolge, für den Reihenfolge- und Umbruch-Vergleich
+        e.kategorie = e.heading?.name ?? null;
+        e.kategorieIndex = e.heading?.index ?? null;
+        delete e.heading;
         const texts = e.rows.map((r) => r.text);
         e.titel = joinRows(texts, { dehyphen: true });
         // Zweite Lesart mit erhaltenem Bindestrich (siehe joinRows).
@@ -324,7 +411,51 @@ export async function extractIvzEntries(pdfDoc) {
         delete e.numberItem;
     });
 
-    return { entries, columns, skipped, pageCount, pageSizes, fontInfo };
+    return {
+        entries,
+        columns,
+        skipped,
+        pageCount,
+        pageSizes,
+        fontInfo,
+        alignment,
+        kategorien: kategorien.map((h) => ({
+            name: h.name,
+            page: h.page,
+            box: h.box,
+            index: h.index,
+            count: h.count,
+        })),
+    };
+}
+
+// Stehen die Nummern einer Spalte bündig rechts? Abweichung = rechte Kante
+// mehr als COL_TOL vom Median der Spalte entfernt. Stehen dabei alle linken
+// Kanten gleich, ist die Spalte linksbündig gesetzt – dann fällt nur die
+// kürzere Nummer aus der Reihe, gemeint ist aber die ganze Spalte.
+function numberAlignment(nums) {
+    if (nums.length < 2) return null;
+    const rights = nums.map((n) => n.item.x + n.item.width);
+    const sorted = [...rights].sort((a, b) => a - b);
+    const med = sorted[Math.floor(sorted.length / 2)];
+    const off = nums.filter((n, i) => Math.abs(rights[i] - med) > COL_TOL);
+    if (!off.length) return null;
+    const lefts = nums.map((n) => n.item.x);
+    const leftAligned = Math.max(...lefts) - Math.min(...lefts) <= 1.5;
+    const hit = leftAligned ? nums : off;
+    return {
+        kind: leftAligned ? 'left' : 'ragged',
+        nummern: hit.map((n) => n.nummer),
+        rect: bboxOfItems(hit.map((n) => n.item)),
+    };
+}
+
+// Kategorie-Überschrift: Zeile in Versalien („ADVENT", „EWIGKEITSSONNTAG
+// (TOTENSONNTAG)"). Titel stehen nie ganz in Versalien.
+function isHeadingText(text) {
+    const letters = text.match(/\p{L}/gu) || [];
+    if (letters.length < 3) return false;
+    return !/\p{Ll}/u.test(text);
 }
 
 // Kasten über die Items mehrerer Zeilen (Seite der ersten Zeile).
@@ -503,8 +634,23 @@ const CAT_OVERVIEW = 'Übersicht';
 
 // Vergleicht die aus der Inhaltsverzeichnis-PDF gelesenen Einträge mit den
 // „genommenen" Liedern der Datenbank und liefert die flache Liste von Checks.
-export function compareIvzPdf(extracted, dbSongs) {
-    const { entries, pageCount, skipped = [], fontInfo = false } = extracted;
+//
+// Seit November 2026 enthält die PDF zwei Verzeichnisse: erst alphabetisch,
+// dann nach Kategorien (`entry.section`). Die bisherigen Prüfungen laufen über
+// den alphabetischen Teil; der Kategorie-Teil wird in compareKategorien gegen
+// die Inhaltsverzeichnis-Kategorien der Datenbank (`tocs`, siehe
+// ivzKategorien.js) geprüft.
+export function compareIvzPdf(extracted, dbSongs, tocs = []) {
+    const {
+        entries: allEntries,
+        pageCount,
+        skipped = [],
+        fontInfo = false,
+        kategorien = [],
+        alignment = [],
+    } = extracted;
+    const entries = allEntries.filter((e) => e.section !== 'kategorie');
+    const katEntries = allEntries.filter((e) => e.section === 'kategorie');
 
     const byId = {};
     for (const l of dbSongs) byId[l.id] = l.liednummer2026;
@@ -644,8 +790,23 @@ export function compareIvzPdf(extracted, dbSongs) {
     // Satzschnitt: Fremdsprachige Lieder (Übersetzungen und englische Lieder,
     // siehe isForeignSong) stehen kursiv – Nummer und Titel –, deutsche aufrecht. Ohne lesbare
     // Schriftnamen ist das nicht feststellbar (fontInfo), dann kein Befund.
+    // Der Kategorie-Teil zählt mit (Seite 16: „511 While We are Waiting, Come"
+    // unter ADVENT kursiv) – bis auf die Kategorie der fremdsprachigen Lieder
+    // selbst („ANDERE SPRACHEN"): Dort steht alles aufrecht.
+    const kat = compareKategorien(katEntries, kategorien, {
+        dbSongs,
+        tocs,
+        byId,
+        genommenByNum,
+        anyByNum,
+        abcMatches: matches,
+    });
     if (fontInfo) {
-        for (const m of matches) {
+        const italicMatches = [
+            ...matches,
+            ...kat.matches.filter((m) => !isAndereSprachen(m.entry.kategorie)),
+        ];
+        for (const m of italicMatches) {
             const foreign = isForeignSong(m.lied);
             const e = m.entry;
             const wrong = [];
@@ -664,16 +825,21 @@ export function compareIvzPdf(extracted, dbSongs) {
                 id: m.lied.id,
                 nummer: e.nummer,
                 title: `Nr. ${e.nummer} · ${e.titel}`,
-                detail: foreign
-                    ? `${isEnglishSong(m.lied) ? 'Englisches Lied' : 'Fremdsprachige Fassung'} – muss kursiv stehen, aber ${wrong.join(' und ')} ${wrong.length > 1 ? 'sind' : 'ist'} aufrecht gesetzt.`
-                    : `Deutsches Lied – muss aufrecht stehen, aber ${wrong.join(' und ')} ${wrong.length > 1 ? 'sind' : 'ist'} kursiv gesetzt.`,
+                detail:
+                    (e.kategorie ? `Kategorie ${e.kategorie}: ` : '') +
+                    (foreign
+                        ? `${isEnglishSong(m.lied) ? 'Englisches Lied' : 'Fremdsprachige Fassung'} – muss kursiv stehen, aber ${wrong.join(' und ')} ${wrong.length > 1 ? 'sind' : 'ist'} aufrecht gesetzt.`
+                        : `Deutsches Lied – muss aufrecht stehen, aber ${wrong.join(' und ')} ${wrong.length > 1 ? 'sind' : 'ist'} kursiv gesetzt.`),
                 loc: e.box,
             });
         }
     }
 
     // Fehlende Einträge: genommen + Nummer, aber im Inhaltsverzeichnis nicht da.
-    for (const [, list] of genommenByNum) {
+    // Ohne alphabetischen Teil (PDF nur mit dem Kategorie-Verzeichnis) fehlt
+    // nichts – die Vollständigkeit prüft dann compareKategorien.
+    const abcPresent = entries.length > 0 || !katEntries.length;
+    for (const [, list] of abcPresent ? genommenByNum : []) {
         for (const l of list) {
             if (matchedDbIds.has(l.id)) continue;
             missing.push({
@@ -775,6 +941,33 @@ export function compareIvzPdf(extracted, dbSongs) {
             },
         ),
     );
+    checks.push(
+        makeCheck(
+            'ivz-number-align',
+            CAT_COMPLETE,
+            'Liednummern rechtsbündig',
+            'Die Liednummern stehen rechtsbündig in ihrer Spalte (Einer unter Einern). Gemeldet wird je Spalte, wenn Nummern davon abweichen – z. B. eine ganz linksbündig gesetzte Spalte.',
+            alignment.map((a) => {
+                const kat = allEntries.find(
+                    (e) => e.page === a.page && e.nummer === a.nummern[0],
+                )?.kategorie;
+                return {
+                    sev: 'error',
+                    nummer: a.nummern[0],
+                    title: `Seite ${a.page}${kat ? ` · ${kat}` : ''}`,
+                    detail:
+                        a.kind === 'left'
+                            ? `Die Nummern dieser Spalte stehen linksbündig statt rechtsbündig (Nr. ${a.nummern.join(', ')})`
+                            : `Nicht rechtsbündig: Nr. ${a.nummern.join(', ')}`,
+                    loc: a.box,
+                };
+            }),
+            {
+                okSummary: 'Alle Liednummern stehen rechtsbündig',
+                problemSummary: (i) => `${i.length} Spalte(n) mit nicht rechtsbündigen Nummern`,
+            },
+        ),
+    );
 
     checks.push(
         makeCheck(
@@ -822,6 +1015,8 @@ export function compareIvzPdf(extracted, dbSongs) {
         ),
     );
 
+    if (katEntries.length) checks.push(...kat.checks);
+
     if (skipped.length) {
         checks.push(
             makeCheck(
@@ -842,4 +1037,347 @@ export function compareIvzPdf(extracted, dbSongs) {
     assignItemFingerprints(checks);
 
     return checks;
+}
+
+// --- Kategorie-Verzeichnis -------------------------------------------------
+//
+// Der zweite Teil der PDF listet die Lieder nach Inhaltsverzeichnis-Kategorien:
+// je Kategorie eine Überschrift in Versalien, darunter „Nr. Titel" wie im
+// alphabetischen Teil, aufsteigend nach Nummer. Ein Lied steht unter jeder
+// seiner Kategorien. Soll ist die Gruppierung des Inhaltsverzeichnis-Exports
+// (groupByTocKategorie): Kategorien in der Reihenfolge ihrer `sortierung`,
+// darin die genommenen Lieder.
+
+const CAT_KAT = 'Kategorien';
+
+// Vergleichsform einer Überschrift: Versalien (ß → SS), Leerraum vereinheitlicht.
+function headingKey(s) {
+    return canon(s).toLocaleUpperCase('de-DE').replace(/\s+/g, ' ').trim();
+}
+
+// Die Kategorie der fremdsprachigen Lieder („ANDERE SPRACHEN") – dort stehen
+// alle Titel aufrecht, der Kursiv-Check nimmt sie aus.
+export function isAndereSprachen(name) {
+    return /^ANDERE SPRACHE/.test(headingKey(name || ''));
+}
+
+// Gedruckte Überschriften den DB-Kategorien zuordnen: erst exakt (in
+// Versalien), dann die ähnlichste übrige ab 0,8 – deren Schreibweise ist dann
+// ein Befund. Rückgabe je Überschrift (Index wie `kategorien`) { group, exact }.
+function matchHeadings(kategorien, groups) {
+    const byHeading = new Array(kategorien.length).fill(null);
+    const used = new Set();
+    kategorien.forEach((h, i) => {
+        const g = groups.find(
+            (gr) => !used.has(gr) && headingKey(gr.kategorie) === headingKey(h.name),
+        );
+        if (g) {
+            byHeading[i] = { group: g, exact: true };
+            used.add(g);
+        }
+    });
+    kategorien.forEach((h, i) => {
+        if (byHeading[i]) return;
+        let best = null;
+        for (const g of groups) {
+            if (used.has(g)) continue;
+            const score = similarity(headingKey(g.kategorie), headingKey(h.name));
+            if (!best || score > best.score) best = { group: g, score };
+        }
+        if (best && best.score >= 0.8) {
+            byHeading[i] = { group: best.group, exact: false };
+            used.add(best.group);
+        }
+    });
+    return byHeading;
+}
+
+function compareKategorien(
+    katEntries,
+    kategorien,
+    { dbSongs, tocs, byId, genommenByNum, anyByNum, abcMatches = [] },
+) {
+    const matches = [];
+    const titleItems = [];
+    const orderItems = [];
+    const headingItems = [];
+    const memberItems = [];
+
+    // Einträge je Überschrift (Lesereihenfolge bleibt erhalten).
+    const byHeading = kategorien.map(() => []);
+    const loose = []; // Einträge vor der ersten Überschrift
+    for (const e of katEntries) {
+        if (e.kategorieIndex != null) byHeading[e.kategorieIndex].push(e);
+        else loose.push(e);
+    }
+    const label = (e) => e.kategorie ?? 'ohne Überschrift';
+
+    // Nummer → DB-Fassung, je Kategorie (dieselbe Nummer darf in einer
+    // Kategorie zweimal stehen: deutsche Fassung + Übersetzung).
+    const matchedByHeading = kategorien.map(() => new Set());
+    [...byHeading, loose].forEach((list, hi) => {
+        const byNum = new Map();
+        for (const e of list) {
+            const k = numKey(e.nummer);
+            if (!byNum.has(k)) byNum.set(k, []);
+            byNum.get(k).push(e);
+        }
+        for (const [k, occs] of byNum) {
+            const dbCands = genommenByNum.get(k) || [];
+            if (!dbCands.length) {
+                const l = (anyByNum.get(k) || [])[0];
+                for (const e of occs) {
+                    titleItems.push({
+                        sev: l ? 'warning' : 'error',
+                        id: l?.id ?? null,
+                        nummer: e.nummer,
+                        title: `Nr. ${e.nummer} · ${e.titel}`,
+                        detail:
+                            `Kategorie ${label(e)}: ` +
+                            (l
+                                ? 'Lied existiert, ist aber nicht „genommen" – es gehört nicht ins Inhaltsverzeichnis.'
+                                : 'Keine passende Liednummer in der Datenbank'),
+                        loc: e.box,
+                    });
+                }
+                continue;
+            }
+            const { pairs, extra } = assignVersions(occs, dbCands);
+            for (const { entry, lied } of pairs) {
+                matches.push({ entry, lied });
+                if (hi < kategorien.length) matchedByHeading[hi].add(lied.id);
+            }
+            for (const e of extra) {
+                titleItems.push({
+                    sev: 'error',
+                    nummer: e.nummer,
+                    title: `Nr. ${e.nummer} · ${e.titel}`,
+                    detail: `Kategorie ${label(e)}: Nr. ${e.nummer} steht ${occs.length}× in dieser Kategorie, es gibt aber nur ${dbCands.length} genommene Fassung(en)`,
+                    loc: e.box,
+                });
+            }
+        }
+    });
+    matches.sort((a, b) => a.entry.index - b.entry.index);
+
+    // Titel: dieselben Regeln wie im alphabetischen Teil – gegen die DB. Steht
+    // derselbe Titel schon so im alphabetischen Teil, meldet ihn dessen Check;
+    // hier nur, was davon abweicht (sonst käme jeder Befund je Kategorie noch
+    // einmal und müsste mehrfach bestätigt werden).
+    const abcTitles = new Map();
+    for (const m of abcMatches) {
+        if (!abcTitles.has(m.lied.id)) abcTitles.set(m.lied.id, new Set());
+        abcTitles.get(m.lied.id).add(canon(m.entry.titel));
+    }
+    for (const { entry: e, lied } of matches) {
+        const verdict = titleVerdict(e, lied.titel);
+        if (verdict === 'ok') continue;
+        if (abcTitles.get(lied.id)?.has(canon(e.titel))) continue;
+        const expected = expectedTitle(e, lied.titel);
+        titleItems.push({
+            sev: verdict === 'suffix' ? 'warning' : 'error',
+            id: lied.id,
+            nummer: e.nummer,
+            title: `Nr. ${e.nummer} · ${expected}`,
+            detail:
+                verdict === 'suffix'
+                    ? `Kategorie ${label(e)}: Der Klammerzusatz der Datenbank fehlt im Druck – DB: „${expected}"`
+                    : `Kategorie ${label(e)}: PDF: „${e.titel}" | DB: „${expected}"`,
+            pdf: e.titel,
+            expected,
+            loc: e.titleBox || e.box,
+        });
+    }
+
+    // Reihenfolge je Kategorie: Nummern aufsteigend (= Titel-ABC).
+    for (const list of [...byHeading, loose]) {
+        for (let i = 1; i < list.length; i++) {
+            const prev = numInt(list[i - 1].nummer);
+            const curr = numInt(list[i].nummer);
+            if (prev != null && curr != null && curr < prev) {
+                orderItems.push({
+                    sev: 'error',
+                    nummer: list[i].nummer,
+                    title: `Nr. ${list[i].nummer} steht nach Nr. ${list[i - 1].nummer}`,
+                    detail: `Kategorie ${label(list[i])}: „${list[i].titel}" steht nicht an der richtigen Stelle – die Liednummern müssen innerhalb der Kategorie aufsteigen.`,
+                    loc: list[i].box,
+                });
+            }
+        }
+    }
+    for (const e of loose) {
+        orderItems.push({
+            sev: 'error',
+            nummer: e.nummer,
+            title: `Nr. ${e.nummer} · ${e.titel}`,
+            detail: 'Eintrag steht im Kategorie-Verzeichnis vor der ersten Kategorie-Überschrift',
+            loc: e.box,
+        });
+    }
+
+    // Überschriften und Zugehörigkeit – nur mit geladenen Inhaltsverzeichnis-
+    // Kategorien prüfbar (Collection fehlt oder keine Leseberechtigung → leer).
+    const tocsLoaded = Array.isArray(tocs) && tocs.length > 0;
+    if (tocsLoaded) {
+        const genommen = dbSongs.filter(
+            (l) => isGenommen(l) && resolveLiednummer2026(l, byId) != null,
+        );
+        const { groups } = groupByTocKategorie(genommen, tocs);
+        const assigned = matchHeadings(kategorien, groups);
+
+        kategorien.forEach((h, i) => {
+            const a = assigned[i];
+            if (!a) {
+                headingItems.push({
+                    sev: 'error',
+                    title: h.name,
+                    detail: `Seite ${h.page}: Keine Inhaltsverzeichnis-Kategorie dieses Namens in der Datenbank`,
+                    loc: h.box,
+                });
+            } else if (!a.exact) {
+                headingItems.push({
+                    sev: 'error',
+                    title: h.name,
+                    detail: `Seite ${h.page}: Schreibweise weicht ab – DB: „${a.group.kategorie}"`,
+                    pdf: h.name,
+                    expected: a.group.kategorie.toLocaleUpperCase('de-DE'),
+                    loc: h.box,
+                });
+            }
+        });
+        // Reihenfolge der Kategorien (Feld `sortierung`).
+        let maxPos = -1;
+        let maxName = null;
+        kategorien.forEach((h, i) => {
+            const a = assigned[i];
+            if (!a) return;
+            const pos = groups.indexOf(a.group);
+            if (pos < maxPos) {
+                headingItems.push({
+                    sev: 'error',
+                    title: h.name,
+                    detail: `Seite ${h.page}: Steht hinter „${maxName}", gehört laut Sortierung der Inhaltsverzeichnis-Kategorien davor`,
+                    loc: h.box,
+                });
+            } else {
+                maxPos = pos;
+                maxName = h.name;
+            }
+        });
+        for (const g of groups) {
+            if (assigned.some((a) => a?.group === g)) continue;
+            headingItems.push({
+                sev: 'error',
+                title: g.kategorie,
+                detail: `Kategorie fehlt im Inhaltsverzeichnis (${g.songs.length} genommene Lieder)`,
+            });
+        }
+
+        // Zugehörigkeit: Wer laut DB in die Kategorie gehört, muss dort stehen –
+        // und umgekehrt.
+        kategorien.forEach((h, i) => {
+            const a = assigned[i];
+            if (!a) return;
+            const expectedIds = new Set(a.group.songs.map((l) => l.id));
+            for (const l of a.group.songs) {
+                if (matchedByHeading[i].has(l.id)) continue;
+                const nummer = resolveLiednummer2026(l, byId);
+                memberItems.push({
+                    sev: 'error',
+                    id: l.id,
+                    nummer,
+                    title: `Nr. ${nummer} · ${l.titel || '—'}`,
+                    detail: `Fehlt unter ${h.name} (Seite ${h.page}) – laut Datenbank in dieser Kategorie`,
+                    loc: h.box,
+                });
+            }
+            for (const m of matches) {
+                if (m.entry.kategorieIndex !== i || expectedIds.has(m.lied.id)) continue;
+                memberItems.push({
+                    sev: 'error',
+                    id: m.lied.id,
+                    nummer: m.entry.nummer,
+                    title: `Nr. ${m.entry.nummer} · ${m.entry.titel}`,
+                    detail: `Steht unter ${h.name}, gehört laut Datenbank nicht in diese Kategorie`,
+                    loc: m.entry.box,
+                });
+            }
+        });
+        memberItems.sort((a, b) => (numInt(a.nummer) ?? 0) - (numInt(b.nummer) ?? 0));
+    }
+
+    const unchecked = {
+        forceStatus: 'info',
+        okSummary:
+            'Nicht prüfbar – die Inhaltsverzeichnis-Kategorien ließen sich nicht laden (Collection „kategorieInhaltsverzeichnis" / Leseberechtigung?)',
+    };
+    const checks = [
+        makeCheck(
+            'ivz-kat-overview',
+            CAT_OVERVIEW,
+            'Erkannte Kategorien',
+            'Kategorie-Überschriften des zweiten Verzeichnisses (nach Kategorien) mit der Zahl ihrer Einträge.',
+            kategorien.map((h) => ({
+                title: h.name,
+                detail: `${h.count} Einträge · Seite ${h.page}`,
+                loc: h.box,
+            })),
+            {
+                forceStatus: 'info',
+                okSummary: `${kategorien.length} Kategorien erkannt`,
+                problemSummary: () =>
+                    `${kategorien.length} Kategorien · ${katEntries.length} Einträge`,
+            },
+        ),
+        makeCheck(
+            'ivz-kat-headings',
+            CAT_KAT,
+            'Kategorie-Überschriften',
+            'Jede Inhaltsverzeichnis-Kategorie der Datenbank, der genommene Lieder zugeordnet sind, steht als Überschrift im Verzeichnis – in der Schreibweise der Datenbank (in Versalien) und in der Reihenfolge ihrer Sortierung.',
+            headingItems,
+            tocsLoaded
+                ? {
+                      okSummary: 'Alle Kategorien vorhanden, richtig geschrieben und sortiert',
+                      problemSummary: (i) => `${i.length} Auffälligkeit(en) bei den Überschriften`,
+                  }
+                : unchecked,
+        ),
+        makeCheck(
+            'ivz-kat-members',
+            CAT_KAT,
+            'Lieder je Kategorie',
+            'Unter jeder Kategorie stehen genau die genommenen Lieder, deren Kategorien ihr in der Datenbank zugeordnet sind (wie im Inhaltsverzeichnis-Export) – fremdsprachige Fassungen eingeschlossen.',
+            memberItems,
+            tocsLoaded
+                ? {
+                      okSummary: 'Alle Kategorien enthalten genau ihre Lieder',
+                      problemSummary: (i) =>
+                          `${i.length} fehlende oder falsch eingeordnete Einträge`,
+                  }
+                : unchecked,
+        ),
+        makeCheck(
+            'ivz-kat-order',
+            CAT_KAT,
+            'Reihenfolge innerhalb der Kategorie',
+            'Innerhalb einer Kategorie steigen die Liednummern auf (= alphabetisch nach Titel).',
+            orderItems,
+            {
+                okSummary: 'Alle Kategorien aufsteigend sortiert',
+                problemSummary: (i) => `${i.length} Reihenfolge-Sprung/Sprünge`,
+            },
+        ),
+        makeCheck(
+            'ivz-kat-title',
+            CAT_KAT,
+            'Nummer und Titel im Kategorie-Verzeichnis',
+            'Jeder Eintrag des Kategorie-Verzeichnisses gehört zu einem genommenen Lied, und der Titel ist so geschrieben wie in der Datenbank (Regeln wie im alphabetischen Teil).',
+            titleItems,
+            {
+                okSummary: 'Alle Einträge passen zu ihrem Lied',
+                problemSummary: (i) => `${i.length} abweichende(r) Eintrag/Einträge`,
+            },
+        ),
+    ];
+    return { checks, matches };
 }

@@ -6,6 +6,11 @@ import { resolveLiednummer2026 } from '@/assets/js/utils';
 import { isGenommen } from '@/assets/js/gesangbuchChecks';
 import VermerkIcon from '@/components/util/VermerkIcon.vue';
 import { bestandAus2000, textVermerk, melodieVermerk } from '@/assets/js/neueLiederStatistik.js';
+import {
+    groupByTocKategorie,
+    kategorieIdFromMapping,
+    kategorieIdsOfLied,
+} from '@/assets/js/ivzKategorien';
 
 // Separater Export des Inhaltsverzeichnisses (Issue #45), das Janosch importieren
 // oder einfach kopieren kann. Zwei Varianten:
@@ -51,17 +56,6 @@ function kategorienOf(lied) {
     const list = Array.isArray(lied?.kategories) ? lied.kategories : [];
     const namen = list.map((k) => k?.kategorie_name?.name).filter(Boolean);
     return namen.length ? [...new Set(namen)] : [];
-}
-
-// Kategorie-IDs eines Liedes (für das Inhaltsverzeichnis-Mapping, Issue #53).
-// Jede Verknüpfung trägt die `kategorie_id`; als Fallback wird die ID aus dem
-// aufgelösten Kategorie-Objekt `kategorie_name` gezogen.
-function kategorieIdsOf(lied) {
-    const list = Array.isArray(lied?.kategories) ? lied.kategories : [];
-    const ids = list
-        .map((k) => (k?.kategorie_id != null ? k.kategorie_id : k?.kategorie_name?.id))
-        .filter((id) => id != null);
-    return [...new Set(ids)];
 }
 
 // Kategorien eines Liedes als {id, name}-Paare (für die Diagnose der nicht
@@ -114,7 +108,7 @@ const base_songs = computed(() => {
         choralbuchNummer: l.melodie?.choralbuchNummer ?? '',
         genommen: isGenommen(l),
         kategorien: kategorienOf(l),
-        kategorie_ids: kategorieIdsOf(l),
+        kategorie_ids: kategorieIdsOfLied(l),
         kategorie_pairs: kategoriePairsOf(l),
         // Änderungsvermerk fürs Musiker-Verzeichnis (Issue #74): wurde Text bzw.
         // Melodie gegenüber dem Gesangbuch 2000 überarbeitet?
@@ -378,31 +372,15 @@ const category_distinct_count = computed(() => {
 // Inhaltsverzeichnis-Kategorie kann mehrere bestehende Kategorien bündeln.
 // Kategorien ohne Zuordnung fließen nicht ins Inhaltsverzeichnis ein.
 
-// Extrahiert die Kategorie-ID aus einem Eintrag des Mapping-Feldes. Robust
-// gegenüber der konkreten Directus-Beziehungsform: O2M liefert die
-// Kategorie-Objekte direkt (`id`), M2M die Junction-Zeilen (`kategorie_id`/
-// `kategorie`); rohe Zahlen/Strings werden ebenfalls akzeptiert.
-function kategorieIdFromMapping(entry) {
-    if (entry == null) return null;
-    if (typeof entry === 'number') return entry;
-    if (typeof entry === 'string') {
-        const n = parseInt(entry, 10);
-        return Number.isNaN(n) ? null : n;
-    }
-    if (typeof entry === 'object') {
-        if (entry.kategorie_id != null) return kategorieIdFromMapping(entry.kategorie_id);
-        if (entry.kategorie != null) return kategorieIdFromMapping(entry.kategorie);
-        if (entry.id != null) return kategorieIdFromMapping(entry.id);
-    }
-    return null;
-}
+// Mapping und Gruppierung stehen in ivzKategorien.js – der Druck-Check des
+// Inhaltsverzeichnisses prüft gegen genau dieselbe Gruppierung.
 
 // Ob überhaupt Inhaltsverzeichnis-Kategorien geladen wurden (Collection kann in
 // Directus noch fehlen bzw. ohne Leseberechtigung sein).
 const toc_available = computed(() => kategorie_inhaltsverzeichnisse.value.length > 0);
 
 // kategorie_id -> Inhaltsverzeichnis-Kategorie (roher Directus-Datensatz mit
-// name/sortierung). Grundlage für die Gruppierung der Lieder.
+// name/sortierung). Grundlage der Diagnose nicht zugeordneter Lieder.
 const tocByKategorieId = computed(() => {
     const map = {};
     for (const toc of kategorie_inhaltsverzeichnisse.value) {
@@ -420,44 +398,24 @@ const tocByKategorieId = computed(() => {
 // Ein Lied erscheint unter jeder Inhaltsverzeichnis-Kategorie, in die (mind.)
 // eine seiner Kategorien fällt. Lieder ohne Zuordnung stehen am Ende.
 const byTocCategory = computed(() => {
-    const map = tocByKategorieId.value;
-    const groups = {};
-    const ensure = (key, name, sortierung) =>
-        (groups[key] ||= { kategorie: name, sortierung, songs: [] });
-
-    for (const s of songs.value) {
-        const tocs = new Map();
-        for (const katId of s.kategorie_ids) {
-            const toc = map[katId];
-            if (toc) tocs.set(toc.id, toc);
-        }
-        if (tocs.size === 0) {
-            ensure(OHNE_IV_KATEGORIE, OHNE_IV_KATEGORIE, null).songs.push(s);
-        } else {
-            for (const toc of tocs.values()) {
-                ensure(
-                    `toc-${toc.id}`,
-                    toc.name || `#${toc.id}`,
-                    toc.sortierung ?? null,
-                ).songs.push(s);
-            }
-        }
+    const { groups, unmapped } = groupByTocKategorie(
+        songs.value,
+        kategorie_inhaltsverzeichnisse.value,
+        (s) => s.kategorie_ids,
+    );
+    const list = groups.map((g) => ({
+        kategorie: g.kategorie,
+        sortierung: g.sortierung,
+        songs: [...g.songs].sort(byNummer),
+    }));
+    if (unmapped.length) {
+        list.push({
+            kategorie: OHNE_IV_KATEGORIE,
+            sortierung: null,
+            songs: [...unmapped].sort(byNummer),
+        });
     }
-
-    return Object.values(groups)
-        .sort((a, b) => {
-            if (a.kategorie === OHNE_IV_KATEGORIE) return 1;
-            if (b.kategorie === OHNE_IV_KATEGORIE) return -1;
-            const sa = a.sortierung;
-            const sb = b.sortierung;
-            if (sa == null && sb == null)
-                return a.kategorie.localeCompare(b.kategorie, 'de', { sensitivity: 'base' });
-            if (sa == null) return 1;
-            if (sb == null) return -1;
-            if (sa !== sb) return sa - sb;
-            return a.kategorie.localeCompare(b.kategorie, 'de', { sensitivity: 'base' });
-        })
-        .map((g) => ({ ...g, songs: [...g.songs].sort(byNummer) }));
+    return list;
 });
 
 // Gesamtzahl der Einträge (Mehrfachzählung: ein Lied pro IV-Kategorie).

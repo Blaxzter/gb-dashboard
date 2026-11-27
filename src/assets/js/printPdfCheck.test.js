@@ -10,6 +10,7 @@ import {
     footerSignature,
     footerSignaturesMatch,
     isEnglishSong,
+    isGreyColor,
     makeCheck,
 } from '@/assets/js/printPdfCheck';
 
@@ -133,7 +134,10 @@ describe('compareCopyrightScope (Melodie-Copyright als „Musik ©"-Zeile, Issue
         const l = { ...lied, text: { ...lied.text, copyright: 'Strube Verlag' } };
         expect(
             run(
-                ['Text: Eberhard Köhler © Strube Verlag', 'Melodie: Christian Lahusen © Bärenreiter'],
+                [
+                    'Text: Eberhard Köhler © Strube Verlag',
+                    'Melodie: Christian Lahusen © Bärenreiter',
+                ],
                 l,
             ),
         ).toEqual([]);
@@ -153,7 +157,11 @@ describe('compareCopyrightScope (Melodie-Copyright als „Musik ©"-Zeile, Issue
         const l = { ...lied, copyright: 'Bärenreiter-Verlag, Kassel' };
         expect(
             run(
-                ['Text: Eberhard Köhler', 'Melodie: Christian Lahusen', '© Bärenreiter-Verlag, Kassel'],
+                [
+                    'Text: Eberhard Köhler',
+                    'Melodie: Christian Lahusen',
+                    '© Bärenreiter-Verlag, Kassel',
+                ],
                 l,
             ),
         ).toEqual([]);
@@ -170,7 +178,11 @@ describe('compareCopyrightScope (Melodie-Copyright als „Musik ©"-Zeile, Issue
         expect(items[0].detail).toMatch(/gleich dem Lied-Copyright/);
     });
     it('Warnung bei „Musik ©"-Zeile ohne Melodie-Copyright in der DB', () => {
-        const l = { ...lied, copyright: 'Bärenreiter', melodie: { ...lied.melodie, copyright: '' } };
+        const l = {
+            ...lied,
+            copyright: 'Bärenreiter',
+            melodie: { ...lied.melodie, copyright: '' },
+        };
         const items = run(
             ['Text: Eberhard Köhler', 'Melodie: Christian Lahusen', 'Musik © Bärenreiter'],
             l,
@@ -879,5 +891,138 @@ describe('checkToClipboardText', () => {
             '© A\t2\ty\t',
             '© B\t3\tz\t',
         ]);
+    });
+});
+
+// --- Graue Liednummer auf der Folgeseite ------------------------------------
+
+describe('extractPdfSongs (graue Nummer auf der Folgeseite)', () => {
+    const DARK = [44, 46, 53];
+    const GREY = [155, 156, 159];
+    // Wie fakePdf, dazu ein Operator-Strom: je Item die Füllfarbe (`rgb`,
+    // Standard Satzschwarz) und ein showText mit seinem Text.
+    function fakePdfColored(pages) {
+        const base = fakePdf(pages);
+        return {
+            ...base,
+            getPage: async (p) => {
+                const page = await base.getPage(p);
+                const fnArray = [];
+                const argsArray = [];
+                for (const it of pages[p - 1]) {
+                    fnArray.push(59, 44);
+                    argsArray.push(it.rgb ?? DARK, [[...it.str].map((c) => ({ unicode: c }))]);
+                }
+                return { ...page, getOperatorList: async () => ({ fnArray, argsArray }) };
+            },
+        };
+    }
+    const grau = (items) => items.map((i) => ({ ...i, rgb: GREY }));
+
+    const lied135 = {
+        id: 1,
+        liednummer2026: 135,
+        status: 'accepted',
+        titel: 'Ein neuer Tag beginnt',
+        melodie: { choralbuchNummer: 86 },
+        text: {
+            strophenEinzeln: [
+                { strophe: 'Ein neuer Tag beginnt' },
+                { strophe: 'Noch ist alles um mich still' },
+                { strophe: 'Was mir Angst und Sorgen schafft' },
+            ],
+        },
+    };
+    const seite1 = [...kopf('135', '86'), noten(), strophe('2. Noch ist alles um mich still', 300)];
+    const seite2 = (kopfItems) => [
+        ...kopfItems,
+        strophe('3. Was mir Angst und Sorgen schafft', 100),
+        fusszeile('Text: Jens Lehmann (1966)', 200),
+    ];
+
+    it('erkennt die grau wiederholte Nummer als Fortsetzung (Seite 198)', async () => {
+        const ex = await extractPdfSongs(fakePdfColored([seite1, seite2(grau(kopf('135', '86')))]));
+        expect(ex.songs).toHaveLength(1);
+        expect(ex.songs[0].pages).toEqual([1, 2]);
+        expect(ex.songs[0].continuations).toMatchObject([
+            { page: 2, nummer: '135', choralnummer: '86', grey: true },
+        ]);
+        // Die Strophe der Folgeseite gehört zum Lied, die Nummern nicht.
+        expect(ex.songs[0].verses.map((v) => v.num)).toEqual([2, 3]);
+        const checks = comparePrintPdf(ex, [lied135]);
+        expect(checks.find((c) => c.id === 'duplicates').items).toEqual([]);
+        expect(checks.find((c) => c.id === 'continuation-number').items).toEqual([]);
+    });
+
+    it('meldet eine falsche Nummer auf der Folgeseite', async () => {
+        const ex = await extractPdfSongs(fakePdfColored([seite1, seite2(grau(kopf('136', '87')))]));
+        expect(ex.songs).toHaveLength(1);
+        const items = comparePrintPdf(ex, [lied135]).find(
+            (c) => c.id === 'continuation-number',
+        ).items;
+        expect(items.map((i) => i.detail)).toEqual([
+            'Seite 2: Folgeseite trägt die Liednummer 136, das Lied hat 135',
+            'Seite 2: Folgeseite trägt die Choralbuchnummer 87, am Liedanfang steht 86',
+        ]);
+        expect(items[0].loc.page).toBe(2);
+    });
+
+    it('meldet eine schwarz statt grau wiederholte Nummer', async () => {
+        const ex = await extractPdfSongs(fakePdfColored([seite1, seite2(kopf('135', '86'))]));
+        expect(ex.songs).toHaveLength(1);
+        const items = comparePrintPdf(ex, [lied135]).find(
+            (c) => c.id === 'continuation-number',
+        ).items;
+        expect(items.map((i) => i.detail)).toEqual([
+            'Seite 2: Die wiederholte Liednummer 135 ist schwarz statt grau gesetzt',
+        ]);
+    });
+
+    it('erkennt die Wiederholung auch ohne Farbinformation an der Nummer', async () => {
+        const ex = await extractPdfSongs(fakePdf([seite1, seite2(kopf('135', '86'))]));
+        expect(ex.songs).toHaveLength(1);
+        expect(ex.songs[0].continuations[0]).toMatchObject({ nummer: '135', grey: null });
+    });
+
+    it('hält die fremdsprachige Fassung unter dem Liedende nicht für eine Wiederholung (Seite 504)', async () => {
+        // Strophenrest des deutschen Liedes oben, darunter beginnt die
+        // Übersetzung mit derselben (schwarzen) Nummer.
+        const seite = [
+            strophe('3. Was mir Angst und Sorgen schafft', 40),
+            fusszeile('Text: Jens Lehmann (1966)', 60),
+            ...kopf('135', '86').map((i) => ({ ...i, yTop: i.yTop + 100 })),
+            strophe('2. Still is everything around', 300),
+        ];
+        const ex = await extractPdfSongs(fakePdfColored([seite1, seite]));
+        expect(ex.songs.map((s) => s.nummer)).toEqual(['135', '135']);
+        expect(ex.songs[0].continuations).toEqual([]);
+    });
+
+    it('hält die graue Choralbuchnummer nicht für eine Wiederholung (Seite 642)', async () => {
+        // Kaum Fließtext auf der Seite – die 11-pt-Choralbuchnummer liegt dann
+        // über der Schwelle für „große Zahl", ist aber nicht im Grad der
+        // Liednummer.
+        const kurz = [
+            ...kopf('136', '219').map((i) => (i.size === 11 ? { ...i, rgb: GREY } : i)),
+            noten(),
+            fusszeile('Text: Jens Lehmann (1966)', 200),
+            fusszeile('Melodie: Jens Lehmann (1966)', 210),
+        ];
+        const ex = await extractPdfSongs(fakePdfColored([seite1, kurz]));
+        expect(ex.songs.map((s) => [s.nummer, s.choralnummer])).toEqual([
+            ['135', '86'],
+            ['136', '219'],
+        ]);
+        expect(ex.songs[0].continuations).toEqual([]);
+    });
+});
+
+describe('isGreyColor', () => {
+    it('unterscheidet Grau von Satzschwarz und Farbe', () => {
+        expect(isGreyColor([155, 156, 159])).toBe(true);
+        expect(isGreyColor([44, 46, 53])).toBe(false);
+        expect(isGreyColor([200, 30, 30])).toBe(false);
+        expect(isGreyColor([255, 255, 255])).toBe(false);
+        expect(isGreyColor(null)).toBe(null);
     });
 });
