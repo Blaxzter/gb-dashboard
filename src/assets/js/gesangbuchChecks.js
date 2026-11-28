@@ -371,6 +371,115 @@ function songItem(lied, detail) {
     };
 }
 
+// --- Tonart je Melodie -------------------------------------------------------
+//
+// Lieder mit derselben Melodie (gleiche `melodieId`) sollen in derselben Tonart
+// gesetzt sein. Die Tonart kommt aus dem Notensatz-Fingerabdruck (Vorzeichen
+// zwischen Schlüssel und Taktart im ersten System, siehe notenAbgleich.js) –
+// ohne PDF-Download. Fremdsprachige Fassungen zählen mit: Sie teilen sich die
+// Melodie mit der deutschen Fassung.
+
+// Dur-Tonart je Anzahl Vorzeichen (−7 … +7), dazu die parallele Molltonart.
+const DUR = ['Ces', 'Ges', 'Des', 'As', 'Es', 'B', 'F', 'C', 'G', 'D', 'A', 'E', 'H', 'Fis', 'Cis'];
+const MOLL = [
+    'as',
+    'es',
+    'b',
+    'f',
+    'c',
+    'g',
+    'd',
+    'a',
+    'e',
+    'h',
+    'fis',
+    'cis',
+    'gis',
+    'dis',
+    'ais',
+];
+
+export function tonartName(fifths) {
+    const i = fifths + 7;
+    const vorzeichen = fifths ? `${Math.abs(fifths)} ${fifths > 0 ? '♯' : '♭'}` : 'ohne Vorzeichen';
+    if (!DUR[i]) return vorzeichen;
+    return `${DUR[i]}-Dur / ${MOLL[i]}-Moll (${vorzeichen})`;
+}
+
+function melodieLabel(lied) {
+    const m = lied.melodie || {};
+    const nr = m.choralbuchNummer
+        ? `Melodie ${m.choralbuchNummer}`
+        : `Melodie #${melodieKey(lied)}`;
+    return m.titel ? `${nr} „${m.titel}“` : nr;
+}
+
+function melodieKey(lied) {
+    return lied.melodieId ?? lied.melodie?.id ?? null;
+}
+
+const liedNr = (l) => l.liednummer2026 || l.liednummer2000 || `#${l.id}`;
+
+// { abweichend, unlesbar }: je Lied ein Item. „abweichend“ nennt alle Lieder
+// einer Melodie, sobald es dort mehr als eine Tonart gibt – welche richtig ist,
+// sagt die Melodie allein nicht (die Mehrheit muss es nicht sein).
+export function melodieTonarten(genommen) {
+    const gruppen = new Map();
+    for (const lied of genommen) {
+        const key = melodieKey(lied);
+        if (key == null) continue;
+        if (!gruppen.has(key)) gruppen.set(key, []);
+        let tonart = null;
+        let problem = 'Notensatz-Fingerabdruck fehlt oder ist veraltet';
+        if (isFingerprintUsable(lied.notentext_fingerprint, lied.notentext)) {
+            const e = engravingFromFingerprint(lied.notentext_fingerprint);
+            tonart = e.key;
+            problem = e.key === null ? e.keyProblem || 'Vorzeichen nicht lesbar' : '';
+        }
+        gruppen.get(key).push({ lied, tonart, problem });
+    }
+
+    const abweichend = [];
+    const unlesbar = [];
+    const sortiert = [...gruppen.values()]
+        .filter((g) => g.length > 1)
+        .sort(
+            (a, b) =>
+                (Number(a[0].lied.melodie?.choralbuchNummer) || Infinity) -
+                (Number(b[0].lied.melodie?.choralbuchNummer) || Infinity),
+        );
+    for (const gruppe of sortiert) {
+        gruppe.sort((a, b) => (Number(liedNr(a.lied)) || 0) - (Number(liedNr(b.lied)) || 0));
+        const lesbar = gruppe.filter((g) => g.tonart !== null);
+        const label = melodieLabel(gruppe[0].lied);
+        if (new Set(lesbar.map((g) => g.tonart)).size > 1) {
+            for (const g of lesbar) {
+                const andere = _.groupBy(
+                    lesbar.filter((o) => o !== g && o.tonart !== g.tonart),
+                    (o) => o.tonart,
+                );
+                const gegen = Object.values(andere)
+                    .map(
+                        (os) =>
+                            `${os.map((o) => liedNr(o.lied)).join(', ')}: ${tonartName(os[0].tonart)}`,
+                    )
+                    .join(' · ');
+                abweichend.push(
+                    songItem(
+                        g.lied,
+                        `${label}: hier ${tonartName(g.tonart)} – anders bei Lied ${gegen}`,
+                    ),
+                );
+            }
+        }
+        for (const g of gruppe) {
+            if (g.tonart !== null) continue;
+            unlesbar.push(songItem(g.lied, `${label}: Tonart nicht prüfbar – ${g.problem}`));
+        }
+    }
+    return { abweichend, unlesbar };
+}
+
 // --- Copyright-Schreibweisen (Issue #70) -----------------------------------
 //
 // Ziel: ähnliche, aber unterschiedlich geschriebene Copyright-Angaben finden,
@@ -1847,6 +1956,27 @@ export const CHECKS = [
                     : `${items.length} genommene(s) Lied(er) mit mehrseitiger Notentext-PDF.`,
                 items,
             );
+        },
+    },
+    {
+        id: 'melodie-tonart',
+        category: 'Export-Bereitschaft',
+        title: 'Lieder einer Melodie stehen in derselben Tonart',
+        description:
+            'Lieder, die dieselbe Melodie verwenden (z. B. Melodie 186 bei Lied 203, 301 und 497), sollen im Notensatz dieselbe Tonart haben – sonst passt das Choralbuch nicht zu allen Liedern, und die Gemeinde singt dieselbe Melodie je nach Lied unterschiedlich hoch. Gelesen werden die Vorzeichen am Anfang der ersten Notenzeile aus dem gespeicherten Notensatz-Fingerabdruck; Dur und die parallele Molltonart (F-Dur / d-Moll) sind dabei nicht unterscheidbar. Gemeldet werden alle Lieder einer Melodie, sobald sich ihre Tonarten unterscheiden. Lieder, deren Tonart sich nicht lesen ließ (Fingerabdruck fehlt oder ist veraltet – unter „Notensatz-Fingerabdrücke“ neu berechnen), erscheinen als Hinweis, damit sie nicht stillschweigend herausfallen.',
+        run({ genommen }) {
+            const { abweichend, unlesbar } = melodieTonarten(genommen);
+            const items = [...abweichend, ...unlesbar];
+            return {
+                status: abweichend.length ? 'warning' : unlesbar.length ? 'info' : 'ok',
+                summary: abweichend.length
+                    ? `${abweichend.length} Lied(er) in einer anderen Tonart als andere Lieder derselben Melodie.` +
+                      (unlesbar.length ? ` ${unlesbar.length} weitere(s) nicht prüfbar.` : '')
+                    : unlesbar.length
+                      ? `Keine Abweichung gefunden – ${unlesbar.length} Lied(er) nicht prüfbar.`
+                      : 'Alle Lieder derselben Melodie stehen in derselben Tonart.',
+                items,
+            };
         },
     },
     {

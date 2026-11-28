@@ -545,3 +545,83 @@ describe('Check „Liedfassungen tragen dieselben Kategorien“ (Issue #124)', (
         expect(r.count).toBe(1);
     });
 });
+
+describe('Check „Lieder einer Melodie stehen in derselben Tonart“', () => {
+    const run = (lieder) => runChecks(lieder).find((c) => c.id === 'melodie-tonart');
+    const FLAT = 0xe260;
+    const SHARP = 0xe262;
+    // Ein System 40–55.2 pt: Violinschlüssel, Vorzeichen, zwei Notenköpfe.
+    const fingerprint = (file, zeichen) => {
+        const codes = [0xe050, ...zeichen, 0xe0a4, 0xe0a4];
+        return {
+            v: 1,
+            file,
+            pages: [
+                {
+                    seq: codes.map((c) => String.fromCodePoint(c)).join(''),
+                    x: codes.map((_, i) => (i < codes.length - 2 ? 10 + i * 5 : 60 + i * 10)),
+                    y: codes.map(() => 47),
+                    staves: [[40, 55.2]],
+                },
+            ],
+        };
+    };
+    const melodie = {
+        id: 1101,
+        choralbuchNummer: 186,
+        titel: 'Ja, heilig wird ein solches Wandern',
+    };
+    const lied = (id, nr, zeichen, extra = {}) => ({
+        id,
+        titel: `Lied ${nr}`,
+        liednummer2026: String(nr),
+        status: 'accepted',
+        melodieId: melodie.id,
+        melodie,
+        notentext: `pdf-${id}`,
+        notentext_fingerprint: fingerprint(`pdf-${id}`, zeichen),
+        ...extra,
+    });
+
+    it('ok, wenn alle Lieder einer Melodie dieselbe Tonart haben', () => {
+        const r = run([lied(1, 301, [SHARP, SHARP]), lied(2, 497, [SHARP, SHARP])]);
+        expect(r.status).toBe('ok');
+        expect(r.items).toEqual([]);
+    });
+
+    it('meldet alle Lieder einer Melodie mit unterschiedlicher Tonart (Melodie 186)', () => {
+        const r = run([
+            lied(1, 301, [SHARP, SHARP]),
+            lied(2, 203, [FLAT]),
+            lied(3, 497, [SHARP, SHARP]),
+            // Andere Melodie, nur ein Lied: zählt nicht.
+            { ...lied(4, 12, []), melodieId: 7, melodie: { id: 7, choralbuchNummer: 7 } },
+        ]);
+        expect(r.status).toBe('warning');
+        expect(r.items.map((i) => [i.nummer, i.detail])).toEqual([
+            [
+                '203',
+                'Melodie 186 „Ja, heilig wird ein solches Wandern“: hier F-Dur / d-Moll (1 ♭) – anders bei Lied 301, 497: D-Dur / h-Moll (2 ♯)',
+            ],
+            [
+                '301',
+                'Melodie 186 „Ja, heilig wird ein solches Wandern“: hier D-Dur / h-Moll (2 ♯) – anders bei Lied 203: F-Dur / d-Moll (1 ♭)',
+            ],
+            [
+                '497',
+                'Melodie 186 „Ja, heilig wird ein solches Wandern“: hier D-Dur / h-Moll (2 ♯) – anders bei Lied 203: F-Dur / d-Moll (1 ♭)',
+            ],
+        ]);
+    });
+
+    it('meldet Lieder mit veraltetem Fingerabdruck als nicht prüfbar', () => {
+        const r = run([
+            lied(1, 301, [SHARP, SHARP]),
+            lied(2, 497, [SHARP, SHARP], { notentext: 'neue-pdf' }),
+        ]);
+        expect(r.status).toBe('info');
+        expect(r.items.map((i) => i.detail)).toEqual([
+            'Melodie 186 „Ja, heilig wird ein solches Wandern“: Tonart nicht prüfbar – Notensatz-Fingerabdruck fehlt oder ist veraltet',
+        ]);
+    });
+});
