@@ -1,7 +1,12 @@
 <script setup>
 import { computed, ref } from 'vue';
 import axios from '@/assets/js/axiossConfig';
-import { hasBarLines, hasStaffLines, isFingerprintUsable } from '@/assets/js/notenFingerprint';
+import {
+    hasBarLines,
+    hasShapes,
+    hasStaffLines,
+    isFingerprintUsable,
+} from '@/assets/js/notenFingerprint';
 import { fingerprintFromPdfBytes } from '@/assets/js/notenFingerprintLoader';
 import { useAppStore } from '@/store/app';
 
@@ -32,13 +37,14 @@ const confirm_dialog = ref(false);
 
 // Fingerabdruck-Zustand eines Liedes. `notentext` ohne Fingerabdruck heißt
 // „fehlt", ein Fingerabdruck zu einer ANDEREN Datei heißt „veraltet". Einer
-// ohne Noten- oder Taktstriche („lines") reicht dem Glyphen-Abgleich, aber der
-// PDF↔MusicXML-Abgleich prüft dann keine Tonhöhen und der Druck-Check keine
-// Taktstriche. Neu berechnet ergänzt er beides.
+// im älteren Format („lines": ohne Noten-/Taktstriche oder ohne die gefüllten
+// Formen) reicht dem Glyphen-Abgleich, aber der PDF↔MusicXML-Abgleich prüft
+// dann keine Tonhöhen und der Druck-Check weder Taktstriche noch den Liedtext
+// unter den Noten. Neu berechnet ergänzt er alles.
 function stateOf(l) {
     if (isFingerprintUsable(l.notentext_fingerprint, l.notentext)) {
         const fp = l.notentext_fingerprint;
-        return hasStaffLines(fp) && hasBarLines(fp) ? 'ok' : 'lines';
+        return hasStaffLines(fp) && hasBarLines(fp) && hasShapes(fp) ? 'ok' : 'lines';
     }
     return l.notentext_fingerprint ? 'stale' : 'missing';
 }
@@ -46,7 +52,7 @@ function stateOf(l) {
 const STATE_LABEL = {
     stale: 'veraltet (andere Datei)',
     missing: 'fehlt',
-    lines: 'ohne Noten-/Taktstriche',
+    lines: 'älteres Format',
 };
 const STATE_COLOR = { stale: 'warning', missing: 'error', lines: 'info' };
 
@@ -213,7 +219,7 @@ async function recompute() {
                             variant="tonal"
                             prepend-icon="mdi-music-clef-treble"
                         >
-                            Ohne Noten-/Taktstriche: {{ counts.lines }}
+                            Älteres Format: {{ counts.lines }}
                         </v-chip>
                     </div>
 
@@ -224,15 +230,18 @@ async function recompute() {
                         density="compact"
                         class="mb-4"
                     >
-                        Fingerabdrücke „ohne Noten-/Taktstriche“ stammen aus der Zeit vor dem
-                        PDF↔MusicXML-Abgleich bzw. vor der Taktstrich-Prüfung. Den Abgleich der
-                        Notenzeichen trägt der Druck-Check damit weiter; die
+                        Fingerabdrücke im „älteren Format“ stammen aus der Zeit vor dem
+                        PDF↔MusicXML-Abgleich, vor der Taktstrich-Prüfung oder vor dem Abgleich des
+                        Liedtexts unter den Noten. Den Abgleich der Notenzeichen trägt der
+                        Druck-Check damit weiter; die
                         <strong>Taktstriche</strong>
-                        (etwa ein alter Export mit Taktstrich am Zeilenumbruch) prüft er aber nur
-                        mit neu berechnetem Fingerabdruck, und der Abgleich unter
+                        (etwa ein alter Export mit Taktstrich am Zeilenumbruch) und den
+                        <strong>Liedtext unter den Noten</strong>
+                        samt Bögen prüft er aber nur mit neu berechnetem Fingerabdruck, und der
+                        Abgleich unter
                         <strong>Checks</strong>
                         kann ohne Notenlinien keine Tonhöhen prüfen. Neu berechnet bekommen sie
-                        beides dazu.
+                        alles dazu.
                     </v-alert>
 
                     <v-alert

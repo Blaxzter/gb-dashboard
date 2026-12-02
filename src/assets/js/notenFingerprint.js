@@ -14,9 +14,9 @@
 //
 // Prüfbar ist das, weil der Musiksatz im Text-Layer steht: Die Noten sind
 // Glyphen der Notenschrift im Private-Use-Bereich (SMuFL, U+E000–U+F8FF). Die
-// Strophe-1-Texte unter den Noten sind dagegen Bild-Stempel ohne Text-Layer
-// (siehe pdfAlign.js) – die Noten sind also alles, was wir haben, und sie
-// genügen:
+// Strophe-1-Texte unter den Noten haben dagegen keinen Text-Layer (sie stehen
+// als Kurven im PDF, siehe „Gefüllte Formen" weiter unten) – für die
+// Zuordnung sind die Noten also alles, was wir haben, und sie genügen:
 //
 //   * Die Glyphen-FOLGE identifiziert die Datei. Sie allein reicht aber NICHT,
 //     um die Sprachfassung zu erkennen: Bei 9 von 12 Liedern mit zwei Fassungen
@@ -128,6 +128,35 @@ function apply(m, x, y) {
     return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
 }
 
+// Gefüllte Formen eines Pfades: { x0, y0, x1, y1, n, area } – Begrenzungsrahmen
+// (y von oben), Zahl der Stützpunkte und Fläche (Summe der Teilpfade, über das
+// Kontrollpolygon). Siehe „Gefüllte Formen" weiter unten.
+function shapeOf(subpaths, height) {
+    let n = 0;
+    let area = 0;
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    for (const pts of subpaths) {
+        if (!pts.length) continue;
+        n += pts.length;
+        let s = 0;
+        for (let j = 0; j < pts.length; j++) {
+            const [ax, ay] = pts[j];
+            const [bx, by] = pts[(j + 1) % pts.length];
+            s += ax * by - bx * ay;
+            if (ax < x0) x0 = ax;
+            if (ax > x1) x1 = ax;
+            if (ay < y0) y0 = ay;
+            if (ay > y1) y1 = ay;
+        }
+        area += Math.abs(s) / 2;
+    }
+    if (!n) return null;
+    return { x0, y0: height - y1, x1, y1: height - y0, n, area };
+}
+
 // Die geraden Linien einer Seite aus der Operator-Liste: lange waagrechte
 // (Notenlinien-Kandidaten) als { y, x0, x1 } und senkrechte (Taktstrich-
 // Kandidaten, aber auch Notenhälse) als { x, y0, y1 } – y von oben, in pt.
@@ -135,18 +164,55 @@ function apply(m, x, y) {
 //
 // Taktstriche zeichnet Finale als Linie, dicke (Schluss-)Striche als schmales
 // Rechteck; beides landet hier in `vertical`, ein Rechteck mit seiner Mitte.
+//
+// Dazu kommen in `shapes` alle GEFÜLLTEN Pfade (siehe shapeOf) – darunter der
+// Liedtext unter den Noten, der im PDF als Kurven steht.
 export async function pageLineSegments(page, OPS) {
     const { width, height } = page.getViewport({ scale: 1 });
     const minLen = MIN_STAFF_LINE_RATIO * width;
     const { fnArray, argsArray } = await page.getOperatorList();
     const horizontal = [];
     const vertical = [];
+    const shapes = [];
     const stack = [];
     let ctm = IDENTITY;
     // Der aktuelle Punkt gilt über `constructPath` hinweg: pdf.js teilt einen
     // Pfad mitunter auf, `moveTo` und `lineTo` kommen dann einzeln.
     let cx = 0;
     let cy = 0;
+    // Der Pfad, der gerade gebaut wird – als Teilpfade mit Punkten in
+    // Seitenkoordinaten. Er gilt bis zum nächsten Mal-Operator; ist das ein
+    // Füllen, wird er zur Form, sonst (Kontur, Clip) verworfen.
+    let subpaths = [];
+    let sub = null;
+    const FILL = new Set(
+        [
+            OPS.fill,
+            OPS.eoFill,
+            OPS.fillStroke,
+            OPS.eoFillStroke,
+            OPS.closeFillStroke,
+            OPS.closeEOFillStroke,
+        ].filter((v) => v != null),
+    );
+    const DISCARD = new Set([OPS.stroke, OPS.closeStroke, OPS.endPath].filter((v) => v != null));
+    // Punkte normalisiert sammeln: InDesign schreibt den Pfad beim Platzieren
+    // neu und lässt dabei doppelte Punkte und das „zurück zum Anfang" vor dem
+    // Schließen weg – ohne das hätte dieselbe Form im Druck einen Punkt weniger.
+    const same = (a, b) => Math.abs(a[0] - b[0]) < 1e-3 && Math.abs(a[1] - b[1]) < 1e-3;
+    const pushPoint = (x, y) => {
+        const p = apply(ctm, x, y);
+        if (!sub) {
+            sub = [];
+            subpaths.push(sub);
+        }
+        if (sub.length && same(sub[sub.length - 1], p)) return;
+        sub.push(p);
+    };
+    const closeSub = () => {
+        if (sub && sub.length > 1 && same(sub[0], sub[sub.length - 1])) sub.pop();
+        sub = null;
+    };
 
     const addVertical = (x, ya, yb) => {
         if (Math.abs(yb - ya) < MIN_VERTICAL_LEN) return;
@@ -194,32 +260,58 @@ export async function pageLineSegments(page, OPS) {
             let k = 0;
             for (const op of ops) {
                 if (op === OPS.moveTo) {
+                    closeSub();
                     cx = coords[k++];
                     cy = coords[k++];
+                    pushPoint(cx, cy);
                 } else if (op === OPS.lineTo) {
                     const x = coords[k++];
                     const y = coords[k++];
                     addLine(cx, cy, x, y);
+                    pushPoint(x, y);
                     cx = x;
                     cy = y;
                 } else if (op === OPS.curveTo) {
+                    pushPoint(coords[k], coords[k + 1]);
+                    pushPoint(coords[k + 2], coords[k + 3]);
                     k += 4;
                     cx = coords[k++];
                     cy = coords[k++];
+                    pushPoint(cx, cy);
                 } else if (op === OPS.curveTo2 || op === OPS.curveTo3) {
+                    pushPoint(coords[k], coords[k + 1]);
                     k += 2;
                     cx = coords[k++];
                     cy = coords[k++];
+                    pushPoint(cx, cy);
                 } else if (op === OPS.rectangle) {
-                    addRect(coords[k], coords[k + 1], coords[k + 2], coords[k + 3]);
+                    const [x, y, w, h] = coords.slice(k, k + 4);
+                    addRect(x, y, w, h);
+                    closeSub();
+                    pushPoint(x, y);
+                    pushPoint(x + w, y);
+                    pushPoint(x + w, y + h);
+                    pushPoint(x, y + h);
+                    closeSub();
                     k += 4;
+                } else if (op === OPS.closePath) {
+                    closeSub();
                 }
             }
+        } else if (FILL.has(fn)) {
+            closeSub();
+            const s = shapeOf(subpaths, height);
+            if (s) shapes.push(s);
+            subpaths = [];
+        } else if (DISCARD.has(fn)) {
+            // Kontur oder Clip-Pfad (clip + endPath): keine Form.
+            subpaths = [];
+            sub = null;
         }
     }
     horizontal.sort((a, b) => a.y - b.y || a.x0 - b.x0);
     vertical.sort((a, b) => a.x - b.x || a.y0 - b.y0);
-    return { horizontal, vertical };
+    return { horizontal, vertical, shapes };
 }
 
 // Lange waagrechte Linien einer Seite als { y, x0, x1 } (y von oben, in pt).
@@ -354,6 +446,117 @@ export function barMarks(bars, dx, dy, page) {
     };
 }
 
+// --- Gefüllte Formen (Liedtext unter den Noten, Bögen, Balken) -------------
+//
+// Der Liedtext unter den Noten steht in der Notensatz-PDF nicht als Text,
+// sondern als Kurven – je Wortgruppe ein gefüllter Pfad. Ebenso Bögen,
+// Haltebögen, Balken, Silbenstriche und Fortsetzungslinien. Weder der
+// Glyphen- noch der Taktstrich-Abgleich sieht sie: Lied 284 (Druck
+// 2026-11-27) trug „wohlerhalten", die DB-Datei „wohlbehalten" – Noten und
+// Taktstriche identisch.
+//
+// Weil der Notensatz 1:1 platziert wird, liegen diese Formen im Druck exakt da,
+// wo sie in der DB-Datei liegen (540 von 571 Notensätzen auf < 0.01 pt). Es
+// braucht also keine Texterkennung: Verglichen werden Lage, Größe, Punktzahl
+// und Fläche jeder Form. Ein anderer Buchstabe ändert Punktzahl und Fläche, ein
+// fehlender Bogen fehlt. Was der Check nicht kann: sagen, WELCHES Wort anders
+// ist – er markiert die Stelle.
+//
+// Ein älterer Export mit gleichem Text verschiebt Silben und streckt
+// Wortabstände; das ist kein Befund (Taktstriche/Notenzeichen melden ihn ggf.).
+// Daher die zwei Wege, auf denen eine Form als „dieselbe" gilt (sameShape).
+
+// Gleiche Form, nur neu geschrieben (InDesign): Größe und Fläche praktisch gleich.
+const SHAPE_SIZE_TOL = 0.15;
+const SHAPE_AREA_TOL = 0.003;
+// Dieselbe Form an etwas anderer Stelle bzw. mit anderen Wortabständen.
+const SHAPE_MOVE_X = 20;
+const SHAPE_MOVE_Y = 4;
+const SHAPE_STRETCH = 6;
+const SHAPE_STRETCH_AREA_TOL = 0.005;
+// Kleine Formen (Balken, Striche: 4 Punkte) mit anderem Winkel – neu gesetzt.
+const SHAPE_SMALL_N = 4;
+const SHAPE_SMALL_SIZE_TOL = 1.5;
+// Formen der Druck-Seite gehören zum Notensatz, wenn sie im Rahmen der
+// DB-Formen liegen (plus dieser Rand).
+const SHAPE_REGION_PAD = 3;
+
+function sameShape(p, d) {
+    const dw = Math.abs(p.x1 - p.x0 - (d.x1 - d.x0));
+    const dh = Math.abs(p.y1 - p.y0 - (d.y1 - d.y0));
+    const dsz = Math.max(dw, dh);
+    const dar = Math.abs(p.area - d.area);
+    const areaTol = (rel) => Math.max(0.05, rel * d.area);
+    const ddx = Math.abs((p.x0 + p.x1) / 2 - (d.x0 + d.x1) / 2);
+    const ddy = Math.abs((p.y0 + p.y1) / 2 - (d.y0 + d.y1) / 2);
+    // Neu geschrieben, an derselben Stelle.
+    if (
+        dsz <= SHAPE_SIZE_TOL &&
+        dar <= areaTol(SHAPE_AREA_TOL) &&
+        ddx <= BAR_X_TOL &&
+        ddy <= BAR_X_TOL
+    )
+        return ddx + ddy;
+    if (p.n !== d.n || ddx > SHAPE_MOVE_X || ddy > SHAPE_MOVE_Y) return null;
+    // Gleiche Punktzahl: dieselbe Form, verschoben oder mit anderen Wortabständen.
+    if (dsz <= SHAPE_STRETCH && dar <= areaTol(SHAPE_STRETCH_AREA_TOL)) return ddx + ddy;
+    if (dsz <= 1 && dar <= areaTol(0.03)) return ddx + ddy;
+    if (d.n <= SHAPE_SMALL_N && dsz <= SHAPE_SMALL_SIZE_TOL) return ddx + ddy;
+    return null;
+}
+
+const shapeObj = ([x0, y0, x1, y1, n, area]) => ({ x0, y0, x1, y1, n, area });
+
+// Gefüllte Formen des Drucks gegen die der DB-Datei halten. `printShapes`
+// ({ x0, y0, x1, y1, n, area }) stehen in Druck-Koordinaten, `fpShapes`
+// ([[x0, y0, x1, y1, n, area]]) in DB-Koordinaten; dx/dy ist die Verschiebung
+// der Platzierung. Verglichen wird nur, was im Rahmen der DB-Formen liegt.
+// Liefert die Formen, die nur im Druck (`extra`) bzw. nur in der DB-Datei
+// (`missing`) stehen – je in DB-Koordinaten.
+export function diffShapes(printShapes, fpShapes, dx, dy) {
+    const db = (fpShapes || []).map(shapeObj);
+    if (!db.length) return { extra: [], missing: [] };
+    const X0 = Math.min(...db.map((s) => s.x0)) - SHAPE_REGION_PAD;
+    const X1 = Math.max(...db.map((s) => s.x1)) + SHAPE_REGION_PAD;
+    const Y0 = Math.min(...db.map((s) => s.y0)) - SHAPE_REGION_PAD;
+    const Y1 = Math.max(...db.map((s) => s.y1)) + SHAPE_REGION_PAD;
+    const pr = (printShapes || [])
+        .map((s) => ({ ...s, x0: s.x0 - dx, x1: s.x1 - dx, y0: s.y0 - dy, y1: s.y1 - dy }))
+        .filter((s) => s.x0 >= X0 && s.x1 <= X1 && s.y0 >= Y0 && s.y1 <= Y1);
+    const used = new Set();
+    const missing = [];
+    for (const d of db) {
+        let bi = -1;
+        let bc = Infinity;
+        pr.forEach((p, i) => {
+            if (used.has(i)) return;
+            const c = sameShape(p, d);
+            if (c != null && c < bc) {
+                bc = c;
+                bi = i;
+            }
+        });
+        if (bi < 0) missing.push(d);
+        else used.add(bi);
+    }
+    return { extra: pr.filter((_, i) => !used.has(i)), missing };
+}
+
+// Kästen um abweichende Formen – auf Druck- und auf DB-Seite (wie barMarks).
+export function shapeMarks(shapes, dx, dy, page) {
+    const PAD = 3;
+    const rect = (s, ox, oy) => ({
+        x: s.x0 + ox - PAD,
+        y: s.y0 + oy - PAD,
+        w: s.x1 - s.x0 + 2 * PAD,
+        h: s.y1 - s.y0 + 2 * PAD,
+    });
+    return {
+        print: shapes.map((s) => ({ page, rect: rect(s, dx, dy) })),
+        original: shapes.map((s) => ({ rect: rect(s, 0, 0) })),
+    };
+}
+
 // Fingerabdruck einer ganzen Notensatz-PDF (PDFDocumentProxy).
 // `fileId` wandert mit in den Wert: Wird `notentext` ausgetauscht, ohne den
 // Fingerabdruck neu zu rechnen, ist der alte Wert erkennbar veraltet und wird
@@ -361,9 +564,10 @@ export function barMarks(bars, dx, dy, page) {
 //
 // `staves` je Seite ([top, bottom, x0, x1] in pt, von oben) ist später
 // dazugekommen und für den PDF↔MusicXML-Abgleich nötig, `bars` ([x, top,
-// bottom], die Taktstriche) noch später für den Druck-Check. Ältere Werte haben
-// sie nicht (oder `staves` nur als [top, bottom]) – für den Glyphen-Abgleich
-// bleiben sie gültig, die Taktstrich-Prüfung entfällt dann für das Lied.
+// bottom], die Taktstriche) noch später für den Druck-Check, ebenso `shapes`
+// ([x0, y0, x1, y1, n, area], die gefüllten Formen). Ältere Werte haben sie
+// nicht (oder `staves` nur als [top, bottom]) – für den Glyphen-Abgleich
+// bleiben sie gültig, die jeweilige Prüfung entfällt dann für das Lied.
 // Ohne `OPS` (pdfjs.OPS) entfällt beides.
 export async function fingerprintNotenPdf(pdfDoc, fileId, OPS) {
     const pages = [];
@@ -376,13 +580,21 @@ export async function fingerprintNotenPdf(pdfDoc, fileId, OPS) {
             y: glyphs.map((g) => r2(g.yTop)),
         };
         if (OPS) {
-            const { horizontal, vertical } = await pageLineSegments(page, OPS);
+            const { horizontal, vertical, shapes } = await pageLineSegments(page, OPS);
             const staves = stavesFromLines(horizontal);
             entry.staves = staves.map((s) => [r2(s.top), r2(s.bottom), r2(s.x0), r2(s.x1)]);
             entry.bars = barsOnStaves(vertical, staves).map((b) => [
                 r2(b.x),
                 r2(b.top),
                 r2(b.bottom),
+            ]);
+            entry.shapes = shapes.map((s) => [
+                r2(s.x0),
+                r2(s.y0),
+                r2(s.x1),
+                r2(s.y1),
+                s.n,
+                r2(s.area),
             ]);
         }
         pages.push(entry);
@@ -403,6 +615,12 @@ export function hasBarLines(fp) {
             (p) => Array.isArray(p?.bars) && (p.staves || []).every((s) => s.length >= 4),
         )
     );
+}
+
+// Trägt der Fingerabdruck die gefüllten Formen (Liedtext unter den Noten,
+// Bögen)?
+export function hasShapes(fp) {
+    return Array.isArray(fp?.pages) && fp.pages.every((p) => Array.isArray(p?.shapes));
 }
 
 // Die Systeme einer Fingerabdruck-Seite als { top, bottom, x0, x1 }.

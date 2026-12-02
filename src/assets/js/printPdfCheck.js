@@ -313,8 +313,8 @@ async function textRunColors(page) {
 // PDF kommt aus vue-pdf-embed (eigene pdf.js-Instanz) – statt dafür eine
 // zweite pdf.js zu laden, stehen die Ids hier fest. Sie sind seit pdf.js 1.x
 // unverändert (die Tabelle wird nur hinten erweitert).
-// pageLineSegments (Taktstriche, notenFingerprint.js) braucht dazu die
-// Pfad-Operatoren.
+// pageLineSegments (Taktstriche und gefüllte Formen, notenFingerprint.js)
+// braucht dazu die Pfad- und Mal-Operatoren.
 const OPS = {
     save: 10,
     restore: 11,
@@ -324,7 +324,17 @@ const OPS = {
     curveTo: 15,
     curveTo2: 16,
     curveTo3: 17,
+    closePath: 18,
     rectangle: 19,
+    stroke: 20,
+    closeStroke: 21,
+    fill: 22,
+    eoFill: 23,
+    fillStroke: 24,
+    eoFillStroke: 25,
+    closeFillStroke: 26,
+    closeEOFillStroke: 27,
+    endPath: 28,
     showText: 44,
     setFillRGBColor: 59,
     paintFormXObjectBegin: 74,
@@ -332,13 +342,15 @@ const OPS = {
     constructPath: 91,
 };
 
-// Senkrechte Linien einer Seite mit Notensatz – daraus liest der
-// Notensatz-Abgleich die gedruckten Taktstriche. null, wenn die Seite keinen
-// Operator-Strom liefert; die Taktstrich-Prüfung entfällt dann.
-async function pageVerticalLines(page) {
+// Vektorgrafik einer Seite mit Notensatz – daraus liest der Notensatz-Abgleich
+// die gedruckten Taktstriche (`vertical`) und die gefüllten Formen (`shapes`:
+// Liedtext unter den Noten, Bögen). null, wenn die Seite keinen Operator-Strom
+// liefert; beide Prüfungen entfallen dann.
+async function pageVectors(page) {
     if (typeof page.getOperatorList !== 'function') return null;
     try {
-        return (await pageLineSegments(page, OPS)).vertical;
+        const { vertical, shapes } = await pageLineSegments(page, OPS);
+        return { vertical, shapes };
     } catch {
         return null;
     }
@@ -717,8 +729,13 @@ export async function extractPdfSongs(pdfDoc) {
             page: p,
         }));
         if (placements.length) {
-            const vlines = await pageVerticalLines(page);
-            if (vlines) placements = placements.map((pl) => ({ ...pl, vlines }));
+            const vec = await pageVectors(page);
+            if (vec)
+                placements = placements.map((pl) => ({
+                    ...pl,
+                    vlines: vec.vertical,
+                    shapes: vec.shapes,
+                }));
         }
 
         if (offPage.length) {

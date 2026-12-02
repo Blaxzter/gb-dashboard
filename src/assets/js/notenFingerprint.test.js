@@ -2,8 +2,11 @@ import { describe, it, expect } from 'vitest';
 import {
     barsOnStaves,
     diffBars,
+    diffShapes,
     hasBarLines,
+    hasShapes,
     isMusicGlyphString,
+    pageLineSegments,
     splitStackedPlacement,
 } from '@/assets/js/notenFingerprint';
 
@@ -156,5 +159,104 @@ describe('Taktstriche', () => {
         expect(hasBarLines({ pages: [{ staves: [[1, 2, 3, 4]], bars: [] }] })).toBe(true);
         expect(hasBarLines({ pages: [{ staves: [[1, 2]], bars: [] }] })).toBe(false);
         expect(hasBarLines({ pages: [{ staves: [[1, 2, 3, 4]] }] })).toBe(false);
+    });
+});
+
+describe('Gefüllte Formen', () => {
+    // pdf.js-Operator-Ids (2.9), wie in printPdfCheck.js.
+    const OPS = {
+        save: 10,
+        restore: 11,
+        transform: 12,
+        moveTo: 13,
+        lineTo: 14,
+        curveTo: 15,
+        closePath: 18,
+        rectangle: 19,
+        stroke: 20,
+        fill: 22,
+        eoFill: 23,
+        endPath: 28,
+        clip: 29,
+        constructPath: 91,
+    };
+    const pageOf = (ops) => ({
+        getViewport: () => ({ width: 300, height: 400 }),
+        getOperatorList: async () => ({
+            fnArray: ops.map((o) => o[0]),
+            argsArray: ops.map((o) => o[1] ?? null),
+        }),
+    });
+    const path = (ops, coords) => [OPS.constructPath, [ops, coords]];
+
+    it('sammelt nur gefüllte Pfade, normalisiert den Rückweg zum Anfang', async () => {
+        const { moveTo: m, lineTo: l, closePath: h, rectangle: re } = OPS;
+        const page = pageOf([
+            // Dreieck, Finale-Art: zurück zum Anfang, dann schließen -> 3 Punkte
+            path([m, l, l, l, h], [0, 0, 10, 0, 10, 10, 0, 0]),
+            [OPS.fill],
+            // Kontur: keine Form
+            path([m, l], [0, 0, 100, 0]),
+            [OPS.stroke],
+            // Clip-Rahmen (InDesign): keine Form
+            path([re], [0, 0, 300, 400]),
+            [OPS.clip],
+            [OPS.endPath],
+            // Rechteck, verschoben gezeichnet
+            [OPS.transform, [1, 0, 0, 1, 50, 100]],
+            path([re], [0, 0, 20, 2]),
+            [OPS.eoFill],
+        ]);
+        const { shapes } = await pageLineSegments(page, OPS);
+        expect(shapes).toEqual([
+            { x0: 0, y0: 390, x1: 10, y1: 400, n: 3, area: 50 },
+            { x0: 50, y0: 298, x1: 70, y1: 300, n: 4, area: 40 },
+        ]);
+    });
+
+    // Eine Wortgruppe, ein Bogen, ein Silbenstrich – in DB-Koordinaten.
+    const WORT = [60, 200, 120, 210, 300, 80.5];
+    const BOGEN = [130, 180, 160, 186, 9, 14.2];
+    const STRICH = [170, 205, 172.5, 205.6, 4, 1.5];
+    const DB = [WORT, BOGEN, STRICH];
+    const obj = ([x0, y0, x1, y1, n, area], dx = 0, dy = 0) => ({
+        x0: x0 + dx,
+        y0: y0 + dy,
+        x1: x1 + dx,
+        y1: y1 + dy,
+        n,
+        area,
+    });
+
+    it('still, wenn der Druck dieselben Formen trägt (verschoben platziert)', () => {
+        const print = DB.map((s) => obj(s, 14, -14));
+        expect(diffShapes(print, DB, 14, -14)).toEqual({ extra: [], missing: [] });
+    });
+
+    it('still bei neu geschriebenen Pfaden (ein Punkt weniger) und verschobenen Silben', () => {
+        const print = [
+            { ...obj(WORT), x0: 65, x1: 125 }, // Silbe um 5 pt gerückt
+            { ...obj(BOGEN), n: 8 }, // InDesign: Rückweg zum Anfang weggelassen
+            obj(STRICH),
+        ];
+        expect(diffShapes(print, DB, 0, 0)).toEqual({ extra: [], missing: [] });
+    });
+
+    it('meldet ein anderes Wort und einen fehlenden Bogen', () => {
+        // „wohlerhalten" statt „wohlbehalten": andere Punktzahl, andere Fläche.
+        const anders = { ...obj(WORT), n: 297, area: 66.4 };
+        const { extra, missing } = diffShapes([anders, obj(STRICH)], DB, 0, 0);
+        expect(missing.map((s) => s.n)).toEqual([300, 9]);
+        expect(extra.map((s) => s.n)).toEqual([297]);
+    });
+
+    it('ignoriert Formen außerhalb des Notensatzes (Seitenlayout)', () => {
+        const print = [...DB.map((s) => obj(s)), obj([10, 500, 290, 520, 40, 900])];
+        expect(diffShapes(print, DB, 0, 0)).toEqual({ extra: [], missing: [] });
+    });
+
+    it('hasShapes verlangt shapes auf jeder Seite', () => {
+        expect(hasShapes({ pages: [{ shapes: [] }] })).toBe(true);
+        expect(hasShapes({ pages: [{ shapes: [] }, {}] })).toBe(false);
     });
 });

@@ -86,6 +86,8 @@ const findings = computed(() => {
                 // Dieselben Fundstellen in DB-Koordinaten – fürs Overlay auf der
                 // Original-Seite im Vergleichs-Dialog.
                 originalLocs: it.originalLocs || null,
+                // Seite der DB-Notensatz-PDF, auf der diese Stellen liegen.
+                originalPage: it.originalPage || 1,
                 // Datei-Id der DB-Notensatz-PDF für den Vergleichs-Dialog.
                 notentextId: it.notentextId || null,
             });

@@ -48,6 +48,9 @@ const loading = ref(false);
 const error = ref('');
 
 const printBoxes = ref([]);
+// Seite der Original-PDF: Bei zweiseitigen Notensätzen liegt der Befund oft auf
+// Seite 2 der Datei.
+const origPage = computed(() => props.finding?.originalPage || 1);
 const origBoxes = ref([]);
 
 async function renderPrint() {
@@ -93,7 +96,8 @@ async function build() {
 // vue-pdf-embed liefert im @loaded das PDFDocumentProxy – daraus die echte
 // Seitengröße (Punkte) für den viewBox des Overlays.
 async function onOrigLoaded(doc) {
-    const vp = (await doc.getPage(1)).getViewport({ scale: 1 });
+    const n = Math.min(origPage.value, doc.numPages);
+    const vp = (await doc.getPage(n)).getViewport({ scale: 1 });
     origSize.value = { width: vp.width, height: vp.height };
 }
 
@@ -214,12 +218,13 @@ function close() {
                             <div class="pane-label">
                                 <v-icon size="small" color="success">mdi-database</v-icon>
                                 Original (Datenbank)
+                                <template v-if="origPage > 1">· Seite {{ origPage }}</template>
                             </div>
                             <div class="page-holder" :style="{ height: pageHeight + 'px' }">
                                 <VuePdfEmbed
                                     v-if="origSource"
                                     :source="origSource"
-                                    :page="1"
+                                    :page="origPage"
                                     :height="pageHeight"
                                     @loaded="onOrigLoaded"
                                 />

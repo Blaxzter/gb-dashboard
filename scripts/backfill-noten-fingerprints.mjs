@@ -15,7 +15,7 @@
 //   --force   auch schon vorhandene, gültige Fingerabdrücke neu berechnen
 //
 // Ohne --force werden auch gültige Fingerabdrücke neu gerechnet, denen die
-// Notenlinien oder Taktstriche fehlen (älteres Format).
+// Notenlinien, Taktstriche oder gefüllten Formen fehlen (älteres Format).
 //
 // Der Token braucht Schreibrechte auf gesangbuchlied. Ohne --token wird
 // VITE_AUTH_TOKEN aus .env gelesen (auch in der obf:-Form).
@@ -34,10 +34,9 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 // Direkt aus dem Dashboard-Modul: notenFingerprint.js hat keine Imports (kein
 // "@/"-Alias, keine Browser-Idiome) und läuft so auch in Node. So rechnet das
 // Skript garantiert dasselbe Format wie Upload und Fingerabdruck-Ansicht –
-// samt Notenlinien und Taktstrichen.
-const { fingerprintNotenPdf, hasBarLines, hasStaffLines, isFingerprintUsable } = await import(
-    new URL('../src/assets/js/notenFingerprint.js', import.meta.url).href
-);
+// samt Notenlinien, Taktstrichen und gefüllten Formen.
+const { fingerprintNotenPdf, hasBarLines, hasShapes, hasStaffLines, isFingerprintUsable } =
+    await import(new URL('../src/assets/js/notenFingerprint.js', import.meta.url).href);
 
 // --- Konfiguration ---------------------------------------------------------
 
@@ -116,9 +115,14 @@ async function main() {
     const todo = lieder.filter((l) => {
         if (FORCE) return true;
         const fp = l.notentext_fingerprint;
-        // Nur überspringen, was schon zur AKTUELLEN Datei passt und Noten- wie
-        // Taktstriche trägt.
-        return !(isFingerprintUsable(fp, l.notentext) && hasStaffLines(fp) && hasBarLines(fp));
+        // Nur überspringen, was schon zur AKTUELLEN Datei passt und Noten-,
+        // Taktstriche und gefüllte Formen trägt.
+        return !(
+            isFingerprintUsable(fp, l.notentext) &&
+            hasStaffLines(fp) &&
+            hasBarLines(fp) &&
+            hasShapes(fp)
+        );
     });
 
     console.log(`${lieder.length} Lieder mit Notensatz, davon ${todo.length} zu berechnen.`);

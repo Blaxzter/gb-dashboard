@@ -1,9 +1,9 @@
 // Notensatz-Abgleich der Druck-PDF gegen die Datenbank.
 //
 // Ergänzt printPdfCheck.js um das, was dort ausdrücklich NICHT geprüft werden
-// kann: den Notensatz selbst (samt Strophe 1, die als Bild-Stempel unter den
-// Noten steht). Möglich wird das über den Fingerabdruck der Noten-Glyphen –
-// warum das trägt, steht in notenFingerprint.js.
+// kann: den Notensatz selbst (samt Strophe 1, die ohne Text-Layer als Kurven
+// unter den Noten steht). Möglich wird das über den Fingerabdruck der
+// Noten-Glyphen – warum das trägt, steht in notenFingerprint.js.
 //
 // Gemeldet werden drei Dinge:
 //   * Im Druck steht nur der ANFANG des Notensatzes – die gedruckten Glyphen
@@ -20,6 +20,9 @@
 //   * Die TAKTSTRICHE weichen ab – bei gleichen Notenzeichen das sichere
 //     Zeichen für einen älteren Export (Lied 65: Taktstriche am Zeilenumbruch,
 //     die der aktuelle Notensatz nicht mehr hat).
+//   * Der LIEDTEXT UNTER DEN NOTEN, Bögen oder Silbenstriche weichen ab – im
+//     PDF gefüllte Kurven, verglichen über ihre Form (Lied 284: „wohlerhalten"
+//     im Druck, „wohlbehalten" in der Datei).
 
 import { resolveLiednummer2026 } from '@/assets/js/utils';
 import {
@@ -29,9 +32,11 @@ import {
     barsOnStaves,
     diffBars,
     diffGlyphMarks,
+    diffShapes,
     fpStaves,
     isFingerprintUsable,
     pickBestCandidate,
+    shapeMarks,
     splitStackedPlacement,
 } from '@/assets/js/notenFingerprint';
 
@@ -279,10 +284,123 @@ export async function checkPrintNotensatz(
     const drift = [];
     const stacked = [];
     const barlines = [];
+    const shapes = [];
     const notCheckable = [];
     // Je (Lied, Datei-Seite) nur ein Befund „Seite fehlt im Druck" – auch wenn
     // mehrere Platzierungen desselben Liedes geprüft werden.
     const reportedMissingPages = new Set();
+
+    // Vektorgrafik einer Platzierung gegen ihre DB-Seite: Taktstriche und
+    // gefüllte Formen. `best` ist der Treffer der Platzierung (pickBestCandidate),
+    // `base` der Kopf des Befunds. Gilt für die geprüfte Haupt-Platzierung eines
+    // Liedes ebenso wie für weitere Seiten desselben Notensatzes.
+    // Seite der DB-Datei (1-basiert), auf der ein Treffer liegt – für den
+    // Vergleichs-Dialog, der sonst immer Seite 1 des Originals zeigt.
+    const originalPageOf = (b) =>
+        Math.max(0, fps.get(b.lied.id)?.pages?.indexOf(b.fpPage) ?? 0) + 1;
+
+    const checkVectors = (placement, best, base, viaNoten) => {
+        const page = placement.page;
+        const originalPage = originalPageOf(best);
+        // Taktstriche: Vektorlinien, die der Glyphen-Abgleich nicht sieht. Stehen
+        // im Druck Striche, die die DB-Datei nicht hat (oder umgekehrt), liegt im
+        // Satz ein anderer Export – auch wenn alle Notenzeichen exakt passen.
+        // Geprüft nur mit Fingerabdruck NEUEN Formats (mit `bars`), wenn die
+        // Druck-Seite ihren Operator-Strom geliefert hat und die Noten sauber
+        // aufeinander liegen: Ist die Gravur eine andere (Lied 462, Druck
+        // 2026-11-27: neu gesetzt, nur ähnliche Notenfolge), stünden die
+        // DB-Taktstriche irgendwo im Druck – das meldet dann der
+        // Notenzeichen-Abgleich, nicht dieser.
+        if (
+            best.residual <= GEOMETRY_TOLERANCE_PT &&
+            Array.isArray(best.fpPage.bars) &&
+            Array.isArray(placement.vlines)
+        ) {
+            const staves = fpStaves(best.fpPage);
+            if (staves.length && staves.every((st) => st.x0 != null)) {
+                const printBars = barsOnStaves(placement.vlines, staves, best.dx, best.dy);
+                const { extra, missing } = diffBars(printBars, best.fpPage.bars, best.dx, best.dy);
+                if (extra.length || missing.length) {
+                    const marks = barMarks([...extra, ...missing], best.dx, best.dy, page);
+                    const parts = [];
+                    if (extra.length)
+                        parts.push(
+                            `${extra.length} Taktstrich${extra.length === 1 ? '' : 'e'} zu viel`,
+                        );
+                    if (missing.length)
+                        parts.push(
+                            missing.length === 1
+                                ? '1 Taktstrich fehlt'
+                                : `${missing.length} Taktstriche fehlen`,
+                        );
+                    barlines.push({
+                        ...base,
+                        sev: 'error',
+                        detail:
+                            `Die Taktstriche im Druck weichen von der Notensatz-Datei ab: ` +
+                            `${parts.join(', ')}. Die Notenzeichen stimmen` +
+                            (best.match === 'exact' ? '' : ' weitgehend') +
+                            ` – vermutlich ist im Satz noch ein älterer Export verknüpft. Die ` +
+                            `Stellen sind markiert – „Vergleich öffnen" zeigt Druck und Original ` +
+                            `nebeneinander.` +
+                            viaNoten,
+                        loc: boundingBox(marks.print) || placementBox(placement),
+                        locs: marks.print,
+                        originalLocs: marks.original,
+                        originalPage,
+                        pdf: `${printBars.length} Taktstriche`,
+                        expected: `${best.fpPage.bars.length} Taktstriche in der Notensatz-Datei`,
+                    });
+                }
+            }
+        }
+
+        // Gefüllte Formen: Liedtext unter den Noten (als Kurven gesetzt), Bögen,
+        // Silbenstriche. Gleiche Voraussetzungen wie bei den Taktstrichen – nur
+        // wenn die Noten sauber aufeinander liegen, stehen die DB-Formen dort,
+        // wo sie im Druck stehen müssen.
+        if (
+            best.residual <= GEOMETRY_TOLERANCE_PT &&
+            Array.isArray(best.fpPage.shapes) &&
+            Array.isArray(placement.shapes)
+        ) {
+            const { extra, missing } = diffShapes(
+                placement.shapes,
+                best.fpPage.shapes,
+                best.dx,
+                best.dy,
+            );
+            if (extra.length || missing.length) {
+                const marks = shapeMarks([...missing, ...extra], best.dx, best.dy, page);
+                const n = marks.print.length;
+                shapes.push({
+                    ...base,
+                    sev: 'error',
+                    detail:
+                        `Der Notensatz im Druck weicht an ${n} Stelle${n === 1 ? '' : 'n'} von der ` +
+                        `Notensatz-Datei ab, obwohl die Notenzeichen stimmen` +
+                        (best.match === 'exact' ? '' : ' (weitgehend)') +
+                        ` – betroffen ist, was im PDF als Kurve steht: der Liedtext unter den Noten, ` +
+                        `Bögen, Silbenstriche, Balken. Vermutlich ist im Satz ein älterer Export ` +
+                        `verknüpft. Welches Wort anders ist, sagt der Abgleich nicht – die Stellen sind ` +
+                        `markiert, „Vergleich öffnen" zeigt Druck und Original nebeneinander.` +
+                        viaNoten,
+                    loc: boundingBox(marks.print) || placementBox(placement),
+                    locs: marks.print,
+                    originalLocs: marks.original,
+                    originalPage,
+                    pdf: [
+                        missing.length &&
+                            `${missing.length} Form(en) der Datei fehlen oder weichen ab`,
+                        extra.length && `${extra.length} Form(en) nur im Druck`,
+                    ]
+                        .filter(Boolean)
+                        .join(', '),
+                    expected: `Liedtext und Bögen wie in der Notensatz-Datei`,
+                });
+            }
+        }
+    };
 
     for (const { ps, lied, cands, ...job } of jobs) {
         let placement = job.placement;
@@ -518,57 +636,27 @@ export async function checkPrintNotensatz(
             continue;
         }
 
-        // Taktstriche: Vektorlinien, die der Glyphen-Abgleich nicht sieht. Stehen
-        // im Druck Striche, die die DB-Datei nicht hat (oder umgekehrt), liegt im
-        // Satz ein anderer Export – auch wenn alle Notenzeichen exakt passen.
-        // Geprüft nur mit Fingerabdruck NEUEN Formats (mit `bars`), wenn die
-        // Druck-Seite ihren Operator-Strom geliefert hat und die Noten sauber
-        // aufeinander liegen: Ist die Gravur eine andere (Lied 462, Druck
-        // 2026-11-27: neu gesetzt, nur ähnliche Notenfolge), stünden die
-        // DB-Taktstriche irgendwo im Druck – das meldet dann der
-        // Notenzeichen-Abgleich, nicht dieser.
-        if (
-            !foreignLayerBelow &&
-            best.residual <= GEOMETRY_TOLERANCE_PT &&
-            Array.isArray(best.fpPage.bars) &&
-            Array.isArray(placement.vlines)
-        ) {
-            const staves = fpStaves(best.fpPage);
-            if (staves.length && staves.every((st) => st.x0 != null)) {
-                const printBars = barsOnStaves(placement.vlines, staves, best.dx, best.dy);
-                const { extra, missing } = diffBars(printBars, best.fpPage.bars, best.dx, best.dy);
-                if (extra.length || missing.length) {
-                    const marks = barMarks([...extra, ...missing], best.dx, best.dy, page);
-                    const parts = [];
-                    if (extra.length)
-                        parts.push(
-                            `${extra.length} Taktstrich${extra.length === 1 ? '' : 'e'} zu viel`,
-                        );
-                    if (missing.length)
-                        parts.push(
-                            missing.length === 1
-                                ? '1 Taktstrich fehlt'
-                                : `${missing.length} Taktstriche fehlen`,
-                        );
-                    barlines.push({
-                        ...base,
-                        sev: 'error',
-                        detail:
-                            `Die Taktstriche im Druck weichen von der Notensatz-Datei ab: ` +
-                            `${parts.join(', ')}. Die Notenzeichen stimmen` +
-                            (best.match === 'exact' ? '' : ' weitgehend') +
-                            ` – vermutlich ist im Satz noch ein älterer Export verknüpft. Die ` +
-                            `Stellen sind markiert – „Vergleich öffnen" zeigt Druck und Original ` +
-                            `nebeneinander.` +
-                            viaNoten,
-                        loc: boundingBox(marks.print) || placementBox(placement),
-                        locs: marks.print,
-                        originalLocs: marks.original,
-                        pdf: `${printBars.length} Taktstriche`,
-                        expected: `${best.fpPage.bars.length} Taktstriche in der Notensatz-Datei`,
-                    });
-                }
-            }
+        if (!foreignLayerBelow) checkVectors(placement, best, base, viaNoten);
+
+        // Weitere Seiten desselben Notensatzes: Ein zweiseitiger Notensatz steht
+        // im Druck auf zwei Seiten, geprüft wird oben aber nur die größte
+        // Platzierung des Liedes (Lied 137: „Oh bleibe" statt „O bleibe" auf der
+        // zweiten Seite, S. 202). Taktstriche und Formen der übrigen Seiten
+        // werden deshalb hier nachgezogen – sofern sie sauber auf eine andere
+        // Seite derselben Datei passen.
+        for (const pl of ps.placements || []) {
+            if (pl === placement || pl.seq.length < MIN_PAGE_GLYPHS) continue;
+            if (pl.page === placement.page && overlaps(pl, placement)) continue;
+            const other = pickBestCandidate(pl, usable).best;
+            if (
+                !other ||
+                other.lied.id !== ist.id ||
+                other.fpPage === best.fpPage ||
+                other.match === 'prefix' ||
+                other.residual > GEOMETRY_TOLERANCE_PT
+            )
+                continue;
+            checkVectors(pl, other, base, viaNoten);
         }
 
         // Dieselbe Gravur, aber einzelne Zeichen weichen ab: Beim Platzieren wurde
@@ -594,6 +682,7 @@ export async function checkPrintNotensatz(
                 // Dieselben Stellen in Koordinaten der DB-PDF – fürs Overlay im
                 // Vergleichs-Dialog auf der Original-Seite.
                 originalLocs: marks.original.length ? marks.original : null,
+                originalPage: originalPageOf(best),
             });
             continue;
         }
@@ -622,6 +711,7 @@ export async function checkPrintNotensatz(
         drift,
         stacked,
         barlines,
+        shapes,
         notCheckable,
         checked: jobs.length,
     };
@@ -711,6 +801,20 @@ export function notensatzChecks(result, makeCheck) {
                 okSummary: 'Alle Taktstriche stimmen mit der Datenbank überein',
                 problemSummary: (i) =>
                     `${i.length} Notensatz/Notensätze mit abweichenden Taktstrichen`,
+            },
+        ),
+    );
+    checks.push(
+        makeCheck(
+            'noten-formen',
+            CAT_NOTEN,
+            'Liedtext und Bögen im Notensatz wie in der Datei',
+            'Der Liedtext unter den Noten steht im PDF nicht als Text, sondern als Kurven – genau wie Bögen, Haltebögen, Silbenstriche und Balken. Der Abgleich der Notenzeichen sieht sie nicht. Weil der Notensatz unskaliert platziert wird, müssen diese Formen im Druck exakt so stehen wie in der Notensatz-Datei; verglichen werden Lage, Größe und Umriss jeder Form, ganz ohne Texterkennung. Weicht eine ab (ein anderes Wort, ein fehlender Bogen oder Silbenstrich), ist im Satz vermutlich ein älterer Export verknüpft. Welches Wort anders ist, sagt der Abgleich nicht – er markiert die Stelle; „Vergleich öffnen“ zeigt Druck und Original nebeneinander. Nur verschobene Silben oder andere Wortabstände bei gleichem Text gelten nicht als Abweichung. Geprüft wird nur, wenn der Fingerabdruck die Formen schon enthält (Ansicht „Noten-Fingerabdrücke“ → neu berechnen).',
+            result.shapes || [],
+            {
+                okSummary: 'Liedtext und Bögen stimmen überall mit der Datenbank überein',
+                problemSummary: (i) =>
+                    `${i.length} Notensatz/Notensätze mit abweichendem Liedtext oder Bögen`,
             },
         ),
     );
