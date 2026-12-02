@@ -4,6 +4,7 @@ import {
     detectColumns,
     detectPdfKind,
     extractIvzEntries,
+    findIvzPages,
     titleVariants,
     titleVerdict,
 } from '@/assets/js/inhaltsverzeichnisPdfCheck';
@@ -117,6 +118,53 @@ describe('detectPdfKind', () => {
             { str: '2. Der Herr ist mein Hirte', x: 28.1, yTop: 200 },
         ];
         expect(await detectPdfKind(fakePdf([liedseite]))).toBe('lieder');
+    });
+});
+
+describe('Inhaltsverzeichnis in der Gesamt-PDF', () => {
+    // Liederteil, dann Nachspann: Psalm, Leerseite, Zwischentitel, Verzeichnis
+    // (mit einer kleinen Kategorie von nur zwei Nummern), Editorische Notiz.
+    const liedseite = [
+        { str: '541', x: 6.2, yTop: 48.7, width: 29.6, size: 20 },
+        { str: '1. Womit soll ich dich wohl loben', x: 28.1, yTop: 200 },
+    ];
+    const seiten = [
+        liedseite,
+        [{ str: 'Wohl dem, der nicht wandelt im Rat der Gottlosen', x: 60, yTop: 100 }],
+        [],
+        [{ str: 'INHALTSVERZEICHNIS', x: 60, yTop: 50 }],
+        spalte([[1, 'Abend wird es wieder'], ...FUELL], 0),
+        [
+            { str: 'CHRISTI HIMMELFAHRT', x: 87.5, yTop: 40 },
+            ...spalte(
+                [
+                    [2, 'Gebt Gott die Ehre'],
+                    [3, 'Gen Himmel aufgefahren ist'],
+                ],
+                0,
+            ),
+        ],
+        [{ str: 'EDITORISCHE NOTIZ', x: 60, yTop: 50 }],
+    ];
+
+    it('findet die Seiten hinter den Liedern bis zum übrigen Nachspann', async () => {
+        expect(await findIvzPages(fakePdf(seiten), { from: 2 })).toEqual([4, 5, 6]);
+    });
+
+    it('liest nur diese Seiten und behält die Seitenzahlen der Gesamt-PDF', async () => {
+        const res = await extractIvzEntries(fakePdf(seiten), { pages: [4, 5, 6] });
+        expect(res.pageCount).toBe(3);
+        expect(res.entries.map((e) => `${e.nummer}|${e.page}`)).toEqual([
+            '1|5',
+            ...FUELL.map(([n]) => `${n}|5`),
+            '2|6',
+            '3|6',
+        ]);
+        expect(res.kategorien.map((k) => `${k.name}|${k.page}`)).toEqual(['CHRISTI HIMMELFAHRT|6']);
+    });
+
+    it('leer, wenn die PDF kein Inhaltsverzeichnis enthält', async () => {
+        expect(await findIvzPages(fakePdf([liedseite, liedseite]), { from: 1 })).toEqual([]);
     });
 });
 

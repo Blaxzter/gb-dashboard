@@ -17,6 +17,7 @@ import {
     compareIvzPdf,
     detectPdfKind,
     extractIvzEntries,
+    findIvzPages,
 } from '@/assets/js/inhaltsverzeichnisPdfCheck.js';
 import { createFingerprintLoader } from '@/assets/js/notenFingerprintLoader.js';
 import { useDruckCheckAcks } from '@/assets/js/druckCheckAcks.js';
@@ -147,6 +148,9 @@ async function analyse() {
             const result = await extractPdfSongs(pdf);
             extracted.value = result;
             checks.value = comparePrintPdf(result, alle_lieder.value);
+            // Gesamt-PDF: Das Inhaltsverzeichnis hinter den Liedern gleich mit
+            // prüfen – sonst bräuchte es dafür eine eigene PDF.
+            checks.value = [...checks.value, ...(await ivzChecksOf(pdf, result))];
             // Textprüfung steht – erst jetzt der Notensatz-Abgleich. Er ist der
             // langsamere Teil (ggf. Noten-PDFs nachladen), das Ergebnis der
             // Textprüfung soll darauf nicht warten.
@@ -164,6 +168,30 @@ async function analyse() {
     } finally {
         processing.value = false;
         noten_progress.value = null;
+    }
+}
+
+// Inhaltsverzeichnis am Ende einer Gesamt-PDF (Liederteil + Nachspann): Seiten
+// suchen und mit der Inhaltsverzeichnis-Prüfung gegen die DB halten. Die
+// Kategorien bekommen ein Präfix, weil beide Prüfungen gleich benannte haben
+// („Übersicht", „Vollständigkeit & Reihenfolge"). Fehlschläge hier dürfen die
+// Liedprüfung nicht mitreißen.
+async function ivzChecksOf(pdf, songsResult) {
+    try {
+        const lastSongPage = Math.max(0, ...songsResult.songs.flatMap((s) => s.pages || []));
+        const pages = await findIvzPages(pdf, { from: lastSongPage + 1 });
+        if (!pages.length) return [];
+        const ivz = await extractIvzEntries(pdf, { pages });
+        if (!ivz.entries.length) return [];
+        if (!store.kategorie_inhaltsverzeichnisse.length) {
+            await store.loadKategorieInhaltsverzeichnis();
+        }
+        return compareIvzPdf(ivz, alle_lieder.value, store.kategorie_inhaltsverzeichnisse).map(
+            (c) => ({ ...c, category: `Inhaltsverzeichnis · ${c.category}` }),
+        );
+    } catch (e) {
+        console.error('Inhaltsverzeichnis-Prüfung fehlgeschlagen', e);
+        return [];
     }
 }
 
@@ -375,6 +403,10 @@ function openSong(id) {
                         aufsteigende Nummern je Kategorie.
                     </li>
                 </ul>
+                <div class="text-medium-emphasis mb-3">
+                    Enthält die PDF das ganze Buch (Lieder und dahinter das Inhaltsverzeichnis),
+                    wird beides in einem Lauf geprüft.
+                </div>
 
                 <div
                     class="drop-zone"

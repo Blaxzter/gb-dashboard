@@ -228,18 +228,25 @@ function joinRows(texts, { dehyphen }) {
 // Eine Inhaltsverzeichnis-PDF in Einträge zerlegen.
 // Rückgabe: { entries, columns, skipped, pageCount, pageSizes }.
 //
+// `pages` (optional): nur diese Seiten lesen (1-basiert, aufsteigend) – für das
+// Inhaltsverzeichnis am Ende einer Gesamt-PDF. Seitenangaben in den Befunden
+// bleiben die der ganzen PDF; `pageCount` zählt dann nur die gelesenen Seiten.
+//
 // Ein Eintrag beginnt mit einer Nummer in der Nummernspalte; eine Zeile ohne
 // Nummer ist die Fortsetzung des zuletzt begonnenen Eintrags (umbrochener
 // Titel). Zeilen vor dem ersten Eintrag (Deckblatt, Spaltenkopf „NR ABC")
 // werden als `skipped` gemeldet, statt still zu verschwinden.
-export async function extractIvzEntries(pdfDoc) {
-    const pageCount = pdfDoc.numPages;
+export async function extractIvzEntries(pdfDoc, { pages } = {}) {
+    const pageNums = pages?.length
+        ? pages
+        : Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1);
+    const pageCount = pageNums.length;
     const pageSizes = {};
     const perPage = [];
     // Ließ sich irgendwo ein Schriftname lesen? Sonst ist „kursiv" unbekannt
     // und der Kursiv-Check wird übersprungen statt alles anzumeckern.
     let fontInfo = false;
-    for (let p = 1; p <= pageCount; p++) {
+    for (const p of pageNums) {
         const page = await pdfDoc.getPage(p);
         const { items, width, height, fontInfo: fi } = await pageItems(page, { withFonts: true });
         pageSizes[p] = { width, height };
@@ -263,39 +270,41 @@ export async function extractIvzEntries(pdfDoc) {
     // (gleiche Seitenparität bei gespiegeltem Satzspiegel).
     const colsByPage = [];
 
-    for (let p = 1; p <= pageCount; p++) {
+    for (let k = 0; k < pageCount; k++) {
+        // Seitennummer in der PDF; `k` zählt die gelesenen Seiten.
+        const p = pageNums[k];
         // Zwischentitel-Seite („INHALTSVERZEICHNIS / Kategorien"): keine
         // einzige Nummer, aber das Wort „Inhaltsverzeichnis". Sie leitet einen
         // Teil ein – seit November 2026 folgt dem alphabetischen Verzeichnis ein
         // zweites nach Kategorien.
-        const pageText = perPage[p - 1].map((i) => i.str).join(' ');
-        const hasNumbers = perPage[p - 1].some((i) => NUM_RE.test(i.str.trim()));
+        const pageText = perPage[k].map((i) => i.str).join(' ');
+        const hasNumbers = perPage[k].some((i) => NUM_RE.test(i.str.trim()));
         if (!hasNumbers && /inhaltsverzeichnis/i.test(pageText)) {
             section = /kategorie/i.test(pageText) ? 'kategorie' : 'abc';
             heading = null;
             cur = null;
-            for (const row of groupRows(perPage[p - 1])) {
+            for (const row of groupRows(perPage[k])) {
                 skipped.push({ page: p, text: rowText(row.items) });
             }
-            colsByPage[p - 1] = colsByPage[p - 3] || columns;
+            colsByPage[k] = colsByPage[k - 2] || columns;
             continue;
         }
 
-        const pageCols = pageColumns(columns, perPage[p - 1], colsByPage[p - 3] || columns);
-        colsByPage[p - 1] = pageCols;
+        const pageCols = pageColumns(columns, perPage[k], colsByPage[k - 2] || columns);
+        colsByPage[k] = pageCols;
         // Was links der ersten Spalte steht, gehört zu keinem Eintrag (Kolumnen-
         // ziffer, Marginalie). Nicht still verwerfen: Es könnte auch eine aus
         // dem Rahmen gelaufene Zeile sein.
         const firstCol = pageCols[0];
         if (firstCol) {
-            const outside = perPage[p - 1].filter((i) => i.x < firstCol.left);
+            const outside = perPage[k].filter((i) => i.x < firstCol.left);
             for (const row of groupRows(outside)) {
                 skipped.push({ page: p, text: rowText(row.items) });
             }
         }
         // Lesereihenfolge: erst die linke Spalte ganz, dann die rechte.
         for (const col of pageCols) {
-            const colItems = perPage[p - 1].filter((i) => i.x >= col.left && i.x < col.end);
+            const colItems = perPage[k].filter((i) => i.x >= col.left && i.x < col.end);
             const colNumbers = []; // Nummern der Einträge dieser Spalte (Bündigkeit)
             for (const row of groupRows(colItems)) {
                 const first = row.items[0];
@@ -465,6 +474,39 @@ function boxOfRows(rows) {
     const items = rows.filter((r) => r.page === page).flatMap((r) => r.items);
     const rect = bboxOfItems(items);
     return rect ? { page, rect } : null;
+}
+
+// Die Seiten des Inhaltsverzeichnisses in einer GESAMT-PDF (Liederteil +
+// Nachspann). Gesucht wird ab `from` (der ersten Seite nach dem letzten Lied):
+// Das Verzeichnis beginnt mit der Titelseite „Inhaltsverzeichnis" und reicht,
+// solange die Seiten Nummernspalten tragen – Zwischentitel und Leerseiten
+// dazwischen gehören dazu; eine kleine Kategorie trägt nur wenige Nummern
+// (CHRISTI HIMMELFAHRT: 4). Die erste Seite mit Text, aber ohne jede Nummer,
+// beendet es – dort beginnt der übrige Nachspann (Editorische Notiz,
+// Impressum), der nicht mitgeprüft wird. Leer, wenn es keins gibt.
+export async function findIvzPages(pdfDoc, { from = 1 } = {}) {
+    const out = [];
+    let started = false;
+    let pendingBlank = [];
+    for (let p = Math.max(1, from); p <= pdfDoc.numPages; p++) {
+        const page = await pdfDoc.getPage(p);
+        const { items } = await pageItems(page);
+        const text = items.map((i) => i.str).join(' ');
+        const numbers = items.filter((i) => NUM_RE.test(i.str.trim())).length;
+        const title = numbers === 0 && /inhaltsverzeichnis/i.test(text);
+        if (!text.trim()) {
+            if (started) pendingBlank.push(p);
+            continue;
+        }
+        if (title || (started && numbers > 0)) {
+            started = true;
+            out.push(...pendingBlank, p);
+            pendingBlank = [];
+        } else if (started) {
+            break;
+        }
+    }
+    return out;
 }
 
 // Welche Sorte Druck-PDF liegt vor? Das Inhaltsverzeichnis trägt pro Seite
