@@ -104,6 +104,11 @@ export async function pageMusicGlyphs(page) {
 
 // Eine Notenlinie ist mindestens so lang wie dieser Anteil der Seitenbreite.
 const MIN_STAFF_LINE_RATIO = 0.12;
+// Senkrechte Linien darunter sind weder Taktstrich noch Hals (Ligaturen,
+// Haarlinien in Zeichen) und blähen die Liste nur auf.
+const MIN_VERTICAL_LEN = 6;
+// Breiter als das ist kein (auch kein dicker Schluss-)Taktstrich mehr.
+const MAX_BAR_WIDTH = 3;
 
 const IDENTITY = [1, 0, 0, 1, 0, 0];
 
@@ -123,13 +128,19 @@ function apply(m, x, y) {
     return [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
 }
 
-// Lange waagrechte Linien einer Seite als { y, x0, x1 } (y von oben, in pt).
+// Die geraden Linien einer Seite aus der Operator-Liste: lange waagrechte
+// (Notenlinien-Kandidaten) als { y, x0, x1 } und senkrechte (Taktstrich-
+// Kandidaten, aber auch Notenhälse) als { x, y0, y1 } – y von oben, in pt.
 // `OPS` ist pdfjs.OPS – die Operator-Nummern gehören zur pdf.js-Version.
-export async function pageHorizontalLines(page, OPS) {
+//
+// Taktstriche zeichnet Finale als Linie, dicke (Schluss-)Striche als schmales
+// Rechteck; beides landet hier in `vertical`, ein Rechteck mit seiner Mitte.
+export async function pageLineSegments(page, OPS) {
     const { width, height } = page.getViewport({ scale: 1 });
     const minLen = MIN_STAFF_LINE_RATIO * width;
     const { fnArray, argsArray } = await page.getOperatorList();
-    const out = [];
+    const horizontal = [];
+    const vertical = [];
     const stack = [];
     let ctm = IDENTITY;
     // Der aktuelle Punkt gilt über `constructPath` hinweg: pdf.js teilt einen
@@ -137,18 +148,34 @@ export async function pageHorizontalLines(page, OPS) {
     let cx = 0;
     let cy = 0;
 
+    const addVertical = (x, ya, yb) => {
+        if (Math.abs(yb - ya) < MIN_VERTICAL_LEN) return;
+        vertical.push({ x, y0: height - Math.max(ya, yb), y1: height - Math.min(ya, yb) });
+    };
     const addLine = (x1, y1, x2, y2) => {
         const [ax, ay] = apply(ctm, x1, y1);
         const [bx, by] = apply(ctm, x2, y2);
         if (Math.abs(ay - by) < 1 && Math.abs(bx - ax) >= minLen) {
-            out.push({ y: height - (ay + by) / 2, x0: Math.min(ax, bx), x1: Math.max(ax, bx) });
+            horizontal.push({
+                y: height - (ay + by) / 2,
+                x0: Math.min(ax, bx),
+                x1: Math.max(ax, bx),
+            });
+        } else if (Math.abs(ax - bx) < 1) {
+            addVertical((ax + bx) / 2, ay, by);
         }
     };
     const addRect = (x, y, w, h) => {
         const [ax, ay] = apply(ctm, x, y);
         const [bx, by] = apply(ctm, x + w, y + h);
         if (Math.abs(bx - ax) >= minLen && Math.abs(by - ay) < 2.5) {
-            out.push({ y: height - (ay + by) / 2, x0: Math.min(ax, bx), x1: Math.max(ax, bx) });
+            horizontal.push({
+                y: height - (ay + by) / 2,
+                x0: Math.min(ax, bx),
+                x1: Math.max(ax, bx),
+            });
+        } else if (Math.abs(bx - ax) < MAX_BAR_WIDTH) {
+            addVertical((ax + bx) / 2, ay, by);
         }
     };
 
@@ -190,12 +217,18 @@ export async function pageHorizontalLines(page, OPS) {
             }
         }
     }
-    out.sort((a, b) => a.y - b.y || a.x0 - b.x0);
-    return out;
+    horizontal.sort((a, b) => a.y - b.y || a.x0 - b.x0);
+    vertical.sort((a, b) => a.x - b.x || a.y0 - b.y0);
+    return { horizontal, vertical };
+}
+
+// Lange waagrechte Linien einer Seite als { y, x0, x1 } (y von oben, in pt).
+export async function pageHorizontalLines(page, OPS) {
+    return (await pageLineSegments(page, OPS)).horizontal;
 }
 
 // Waagrechte Linien (nach y sortiert) zu Fünfliniensystemen gruppieren.
-// Liefert [{ top, bottom }] von oben nach unten, y von oben in pt.
+// Liefert [{ top, bottom, x0, x1 }] von oben nach unten, y von oben in pt.
 export function stavesFromLines(lines) {
     const runs = [];
     let current = [];
@@ -227,11 +260,98 @@ export function stavesFromLines(lines) {
     for (const run of runs) {
         for (let start = 0; start + 5 <= run.length; start += 5) {
             const chunk = run.slice(start, start + 5);
-            staves.push({ top: chunk[0].y, bottom: chunk[4].y });
+            staves.push({
+                top: chunk[0].y,
+                bottom: chunk[4].y,
+                x0: Math.min(...chunk.map((l) => l.x0)),
+                x1: Math.max(...chunk.map((l) => l.x1)),
+            });
         }
     }
     staves.sort((a, b) => a.top - b.top);
     return staves;
+}
+
+// --- Taktstriche -----------------------------------------------------------
+//
+// Taktstriche sind – wie die Notenlinien – keine Glyphen, sondern Vektorlinien.
+// Der Glyphen-Abgleich sieht sie deshalb nicht: Lied 65 (Druck 2026-11-27)
+// trug noch einen alten Export mit Taktstrichen am Zeilenende und -anfang, wo
+// der aktuelle Notensatz einen über den Umbruch laufenden Takt offen lässt. Die
+// Notenzeichen waren identisch, einige nur um ≤ 0.48 pt gerückt – für den
+// Glyphen-Abgleich ein exakter Treffer.
+//
+// Ein Taktstrich ist eine senkrechte Linie, die genau von der obersten Linie
+// eines Systems bis zur untersten eines (desselben oder eines tieferen) Systems
+// reicht. Notenhälse enden fast nie auf beiden Linien zugleich; tut einer es
+// doch, steht er in Druck und DB gleichermaßen und fällt im Vergleich heraus.
+
+// So weit dürfen Anfang/Ende eines Taktstrichs von der äußeren Notenlinie
+// abweichen (Linienstärke, Rundung).
+const BAR_Y_TOL = 0.8;
+// So weit darf ein Taktstrich im Druck seitlich von der DB-Position abweichen.
+// Ein neuer Export rückt Hälse und Striche um bis zu ~0.5 pt – das ist
+// derselbe Taktstrich, kein fehlender.
+export const BAR_X_TOL = 1.5;
+
+// Senkrechte Linien ({ x, y0, y1 }) auf Taktstriche der Systeme ({ top, bottom,
+// x0, x1 }) reduzieren: [{ x, top, bottom }]. `dx`/`dy` verschieben die
+// Systeme (Druck-PDF: Platzierung des Notensatzes auf der Seite).
+export function barsOnStaves(verticals, staves, dx = 0, dy = 0) {
+    const out = [];
+    if (!staves?.length) return out;
+    const sh = staves.map((s) => ({
+        top: s.top + dy,
+        bottom: s.bottom + dy,
+        x0: (s.x0 ?? -Infinity) + dx,
+        x1: (s.x1 ?? Infinity) + dx,
+    }));
+    for (const v of verticals) {
+        const from = sh.find(
+            (s) => Math.abs(v.y0 - s.top) <= BAR_Y_TOL && v.x >= s.x0 - 2 && v.x <= s.x1 + 2,
+        );
+        if (!from) continue;
+        const to = sh.find(
+            (s) => s.bottom >= from.bottom - BAR_Y_TOL && Math.abs(v.y1 - s.bottom) <= BAR_Y_TOL,
+        );
+        if (!to) continue;
+        // Derselbe Strich doppelt (Linie + Rechteck, Stapel desselben Exports)?
+        if (out.some((b) => b.top === from.top && Math.abs(b.x - v.x) < 0.3)) continue;
+        out.push({ x: v.x, top: from.top, bottom: to.bottom });
+    }
+    return out.sort((a, b) => a.top - b.top || a.x - b.x);
+}
+
+// Taktstriche des Drucks gegen die der DB-Datei halten. `printBars` stehen in
+// Druck-Koordinaten, `fpBars` ([[x, top, bottom]]) in DB-Koordinaten; dx/dy ist
+// die Verschiebung der Platzierung. Liefert die Striche, die nur im Druck
+// (`extra`) bzw. nur in der DB-Datei (`missing`) stehen – je in DB-Koordinaten.
+export function diffBars(printBars, fpBars, dx, dy) {
+    const db = (fpBars || []).map(([x, top, bottom]) => ({ x, top, bottom }));
+    const pr = printBars.map((b) => ({ x: b.x - dx, top: b.top - dy, bottom: b.bottom - dy }));
+    const same = (a, b) =>
+        Math.abs(a.x - b.x) <= BAR_X_TOL &&
+        Math.abs(a.top - b.top) <= BAR_Y_TOL &&
+        Math.abs(a.bottom - b.bottom) <= BAR_Y_TOL;
+    return {
+        extra: pr.filter((p) => !db.some((d) => same(p, d))),
+        missing: db.filter((d) => !pr.some((p) => same(p, d))),
+    };
+}
+
+// Kästen um abweichende Taktstriche – auf Druck- und auf DB-Seite (wie
+// diffGlyphMarks).
+export function barMarks(bars, dx, dy, page) {
+    const rect = (b, ox, oy) => ({
+        x: b.x + ox - 6,
+        y: b.top + oy - 4,
+        w: 12,
+        h: b.bottom - b.top + 8,
+    });
+    return {
+        print: bars.map((b) => ({ page, rect: rect(b, dx, dy) })),
+        original: bars.map((b) => ({ rect: rect(b, 0, 0) })),
+    };
 }
 
 // Fingerabdruck einer ganzen Notensatz-PDF (PDFDocumentProxy).
@@ -239,10 +359,12 @@ export function stavesFromLines(lines) {
 // Fingerabdruck neu zu rechnen, ist der alte Wert erkennbar veraltet und wird
 // verworfen, statt einen Fehlalarm auszulösen.
 //
-// `staves` je Seite ([top, bottom] in pt, von oben) ist später dazugekommen und
-// nur für den PDF↔MusicXML-Abgleich nötig. Ältere Werte haben es nicht – für
-// den Druck-Check bleiben sie gültig, der Abgleich prüft dann ohne Tonhöhen.
-// Ohne `OPS` (pdfjs.OPS) entfällt es.
+// `staves` je Seite ([top, bottom, x0, x1] in pt, von oben) ist später
+// dazugekommen und für den PDF↔MusicXML-Abgleich nötig, `bars` ([x, top,
+// bottom], die Taktstriche) noch später für den Druck-Check. Ältere Werte haben
+// sie nicht (oder `staves` nur als [top, bottom]) – für den Glyphen-Abgleich
+// bleiben sie gültig, die Taktstrich-Prüfung entfällt dann für das Lied.
+// Ohne `OPS` (pdfjs.OPS) entfällt beides.
 export async function fingerprintNotenPdf(pdfDoc, fileId, OPS) {
     const pages = [];
     for (let p = 1; p <= pdfDoc.numPages; p++) {
@@ -254,8 +376,14 @@ export async function fingerprintNotenPdf(pdfDoc, fileId, OPS) {
             y: glyphs.map((g) => r2(g.yTop)),
         };
         if (OPS) {
-            const staves = stavesFromLines(await pageHorizontalLines(page, OPS));
-            entry.staves = staves.map((s) => [r2(s.top), r2(s.bottom)]);
+            const { horizontal, vertical } = await pageLineSegments(page, OPS);
+            const staves = stavesFromLines(horizontal);
+            entry.staves = staves.map((s) => [r2(s.top), r2(s.bottom), r2(s.x0), r2(s.x1)]);
+            entry.bars = barsOnStaves(vertical, staves).map((b) => [
+                r2(b.x),
+                r2(b.top),
+                r2(b.bottom),
+            ]);
         }
         pages.push(entry);
     }
@@ -265,6 +393,21 @@ export async function fingerprintNotenPdf(pdfDoc, fileId, OPS) {
 // Trägt der Fingerabdruck die Notenlinien (für den PDF↔MusicXML-Abgleich)?
 export function hasStaffLines(fp) {
     return Array.isArray(fp?.pages) && fp.pages.every((p) => Array.isArray(p?.staves));
+}
+
+// Trägt der Fingerabdruck die Taktstriche (samt Systembreite)?
+export function hasBarLines(fp) {
+    return (
+        Array.isArray(fp?.pages) &&
+        fp.pages.every(
+            (p) => Array.isArray(p?.bars) && (p.staves || []).every((s) => s.length >= 4),
+        )
+    );
+}
+
+// Die Systeme einer Fingerabdruck-Seite als { top, bottom, x0, x1 }.
+export function fpStaves(fpPage) {
+    return (fpPage?.staves || []).map(([top, bottom, x0, x1]) => ({ top, bottom, x0, x1 }));
 }
 
 // Ist der gespeicherte Wert benutzbar – und gehört er noch zur aktuellen Datei?

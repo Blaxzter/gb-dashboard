@@ -17,12 +17,19 @@
 //     noch an einem alten Export.
 //   * Es liegen MEHRERE Notensätze übereinander (doppelt platzierter Rahmen,
 //     alter Export unter dem neuen).
+//   * Die TAKTSTRICHE weichen ab – bei gleichen Notenzeichen das sichere
+//     Zeichen für einen älteren Export (Lied 65: Taktstriche am Zeilenumbruch,
+//     die der aktuelle Notensatz nicht mehr hat).
 
 import { resolveLiednummer2026 } from '@/assets/js/utils';
 import {
     GEOMETRY_TOLERANCE_PT,
     alignPlacement,
+    barMarks,
+    barsOnStaves,
+    diffBars,
     diffGlyphMarks,
+    fpStaves,
     isFingerprintUsable,
     pickBestCandidate,
     splitStackedPlacement,
@@ -271,6 +278,7 @@ export async function checkPrintNotensatz(
     const unknownSource = [];
     const drift = [];
     const stacked = [];
+    const barlines = [];
     const notCheckable = [];
     // Je (Lied, Datei-Seite) nur ein Befund „Seite fehlt im Druck" – auch wenn
     // mehrere Platzierungen desselben Liedes geprüft werden.
@@ -302,6 +310,10 @@ export async function checkPrintNotensatz(
         }
 
         let { best } = pickBestCandidate(placement, usable);
+        // Liegt unter dem sichtbaren Notensatz ein ANDERER, sind dessen Linien
+        // im Operator-Strom mit drin – die Taktstriche ließen sich nicht mehr
+        // einer Ebene zuordnen. Gemeldet ist das dann schon als „übereinander".
+        let foreignLayerBelow = false;
 
         // Mehrere Notensätze übereinander: Sichtbar ist der oberste – er wird wie
         // gewohnt weitergeprüft, die darunter liegenden werden gemeldet.
@@ -355,6 +367,7 @@ export async function checkPrintNotensatz(
             });
             placement = top.placement;
             best = top.best;
+            foreignLayerBelow = !harmless;
         }
 
         if (!best) {
@@ -505,6 +518,59 @@ export async function checkPrintNotensatz(
             continue;
         }
 
+        // Taktstriche: Vektorlinien, die der Glyphen-Abgleich nicht sieht. Stehen
+        // im Druck Striche, die die DB-Datei nicht hat (oder umgekehrt), liegt im
+        // Satz ein anderer Export – auch wenn alle Notenzeichen exakt passen.
+        // Geprüft nur mit Fingerabdruck NEUEN Formats (mit `bars`), wenn die
+        // Druck-Seite ihren Operator-Strom geliefert hat und die Noten sauber
+        // aufeinander liegen: Ist die Gravur eine andere (Lied 462, Druck
+        // 2026-11-27: neu gesetzt, nur ähnliche Notenfolge), stünden die
+        // DB-Taktstriche irgendwo im Druck – das meldet dann der
+        // Notenzeichen-Abgleich, nicht dieser.
+        if (
+            !foreignLayerBelow &&
+            best.residual <= GEOMETRY_TOLERANCE_PT &&
+            Array.isArray(best.fpPage.bars) &&
+            Array.isArray(placement.vlines)
+        ) {
+            const staves = fpStaves(best.fpPage);
+            if (staves.length && staves.every((st) => st.x0 != null)) {
+                const printBars = barsOnStaves(placement.vlines, staves, best.dx, best.dy);
+                const { extra, missing } = diffBars(printBars, best.fpPage.bars, best.dx, best.dy);
+                if (extra.length || missing.length) {
+                    const marks = barMarks([...extra, ...missing], best.dx, best.dy, page);
+                    const parts = [];
+                    if (extra.length)
+                        parts.push(
+                            `${extra.length} Taktstrich${extra.length === 1 ? '' : 'e'} zu viel`,
+                        );
+                    if (missing.length)
+                        parts.push(
+                            missing.length === 1
+                                ? '1 Taktstrich fehlt'
+                                : `${missing.length} Taktstriche fehlen`,
+                        );
+                    barlines.push({
+                        ...base,
+                        sev: 'error',
+                        detail:
+                            `Die Taktstriche im Druck weichen von der Notensatz-Datei ab: ` +
+                            `${parts.join(', ')}. Die Notenzeichen stimmen` +
+                            (best.match === 'exact' ? '' : ' weitgehend') +
+                            ` – vermutlich ist im Satz noch ein älterer Export verknüpft. Die ` +
+                            `Stellen sind markiert – „Vergleich öffnen" zeigt Druck und Original ` +
+                            `nebeneinander.` +
+                            viaNoten,
+                        loc: boundingBox(marks.print) || placementBox(placement),
+                        locs: marks.print,
+                        originalLocs: marks.original,
+                        pdf: `${printBars.length} Taktstriche`,
+                        expected: `${best.fpPage.bars.length} Taktstriche in der Notensatz-Datei`,
+                    });
+                }
+            }
+        }
+
         // Dieselbe Gravur, aber einzelne Zeichen weichen ab: Beim Platzieren wurde
         // ein Glyph ersetzt oder fehlt im Satz-Font (typisch eine Pause – ein
         // echter Satzfehler, das gedruckte Zeichen stimmt dann nicht). Statt „kein
@@ -555,6 +621,7 @@ export async function checkPrintNotensatz(
         unknownSource,
         drift,
         stacked,
+        barlines,
         notCheckable,
         checked: jobs.length,
     };
@@ -630,6 +697,20 @@ export function notensatzChecks(result, makeCheck) {
             {
                 okSummary: 'Alle Notensätze stehen exakt wie in der Datenbank',
                 problemSummary: (i) => `${i.length} Notensatz/Notensätze mit Abweichung`,
+            },
+        ),
+    );
+    checks.push(
+        makeCheck(
+            'noten-taktstriche',
+            CAT_NOTEN,
+            'Taktstriche wie in der Notensatz-Datei',
+            'Taktstriche sind im PDF Linien, keine Notenzeichen – der Abgleich der Notenzeichen sieht sie nicht. Verglichen werden deshalb zusätzlich alle Taktstriche des gedruckten Notensatzes mit denen der Notensatz-Datei. Stehen im Druck welche, die die Datei nicht hat (oder fehlen welche), ist im Satz vermutlich ein älterer Export verknüpft – typisch: Taktstriche am Zeilenende und -anfang, wo der aktuelle Notensatz einen über den Umbruch laufenden Takt offen lässt. Geprüft wird nur, wenn der Fingerabdruck die Taktstriche schon enthält (Ansicht „Noten-Fingerabdrücke“ → neu berechnen).',
+            result.barlines || [],
+            {
+                okSummary: 'Alle Taktstriche stimmen mit der Datenbank überein',
+                problemSummary: (i) =>
+                    `${i.length} Notensatz/Notensätze mit abweichenden Taktstrichen`,
             },
         ),
     );

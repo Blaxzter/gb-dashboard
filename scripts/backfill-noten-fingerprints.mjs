@@ -14,6 +14,9 @@
 //   --dry     nichts schreiben, nur zeigen, was passieren würde
 //   --force   auch schon vorhandene, gültige Fingerabdrücke neu berechnen
 //
+// Ohne --force werden auch gültige Fingerabdrücke neu gerechnet, denen die
+// Notenlinien oder Taktstriche fehlen (älteres Format).
+//
 // Der Token braucht Schreibrechte auf gesangbuchlied. Ohne --token wird
 // VITE_AUTH_TOKEN aus .env gelesen (auch in der obf:-Form).
 
@@ -27,50 +30,14 @@ const pdfjs = require('pdfjs-dist/legacy/build/pdf.js');
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
-// --- notenFingerprint.js gespiegelt ---------------------------------------
-// Bewusst dupliziert statt importiert: Das Modul liegt hinter dem Vite-Alias
-// "@/" und nutzt Browser-Idiome; ein Build nur für dieses Einmal-Skript wäre
-// unverhältnismäßig. Ändert sich das Format dort, muss FINGERPRINT_VERSION
-// steigen – dann gelten die hier geschriebenen Werte als veraltet und werden
-// ignoriert statt falsch ausgewertet.
-const FINGERPRINT_VERSION = 1;
-const PUA_MIN = 0xe000;
-const PUA_MAX = 0xf8ff;
-
-function isMusicGlyphString(str) {
-    const s = (str || '').replace(/\s/g, '');
-    if (!s) return false;
-    for (const ch of s) {
-        const c = ch.codePointAt(0);
-        if (!(c >= PUA_MIN && c <= PUA_MAX)) return false;
-    }
-    return true;
-}
-
-const r2 = (n) => Math.round(n * 100) / 100;
-
-async function fingerprintNotenPdf(pdfDoc, fileId) {
-    const pages = [];
-    for (let p = 1; p <= pdfDoc.numPages; p++) {
-        const page = await pdfDoc.getPage(p);
-        const viewport = page.getViewport({ scale: 1 });
-        const content = await page.getTextContent();
-        const glyphs = [];
-        for (const it of content.items) {
-            if (typeof it.str !== 'string' || !isMusicGlyphString(it.str)) continue;
-            const s = it.str.replace(/\s/g, '');
-            const x = it.transform[4];
-            const yTop = viewport.height - it.transform[5];
-            for (const ch of s) glyphs.push({ ch, x, yTop });
-        }
-        pages.push({
-            seq: glyphs.map((g) => g.ch).join(''),
-            x: glyphs.map((g) => r2(g.x)),
-            y: glyphs.map((g) => r2(g.yTop)),
-        });
-    }
-    return { v: FINGERPRINT_VERSION, file: fileId ?? null, pages };
-}
+// --- Fingerabdruck ---------------------------------------------------------
+// Direkt aus dem Dashboard-Modul: notenFingerprint.js hat keine Imports (kein
+// "@/"-Alias, keine Browser-Idiome) und läuft so auch in Node. So rechnet das
+// Skript garantiert dasselbe Format wie Upload und Fingerabdruck-Ansicht –
+// samt Notenlinien und Taktstrichen.
+const { fingerprintNotenPdf, hasBarLines, hasStaffLines, isFingerprintUsable } = await import(
+    new URL('../src/assets/js/notenFingerprint.js', import.meta.url).href
+);
 
 // --- Konfiguration ---------------------------------------------------------
 
@@ -149,8 +116,9 @@ async function main() {
     const todo = lieder.filter((l) => {
         if (FORCE) return true;
         const fp = l.notentext_fingerprint;
-        // Nur überspringen, was schon zur AKTUELLEN Datei passt.
-        return !(fp && fp.v === FINGERPRINT_VERSION && fp.file === l.notentext);
+        // Nur überspringen, was schon zur AKTUELLEN Datei passt und Noten- wie
+        // Taktstriche trägt.
+        return !(isFingerprintUsable(fp, l.notentext) && hasStaffLines(fp) && hasBarLines(fp));
     });
 
     console.log(`${lieder.length} Lieder mit Notensatz, davon ${todo.length} zu berechnen.`);
@@ -178,7 +146,7 @@ async function main() {
                     continue;
                 }
                 const doc = await pdfjs.getDocument({ data: bytes, disableFontFace: true }).promise;
-                const fp = await fingerprintNotenPdf(doc, lied.notentext);
+                const fp = await fingerprintNotenPdf(doc, lied.notentext, pdfjs.OPS);
                 await doc.destroy();
 
                 const glyphs = fp.pages.reduce((a, p) => a + p.seq.length, 0);

@@ -22,7 +22,11 @@
 import { resolveLiednummer2026, similarity, status_mapping } from '@/assets/js/utils';
 import { buildFooter, melodyCopyrightPlacement } from '@/assets/js/authorFormat';
 import { isGenommen } from '@/assets/js/gesangbuchChecks';
-import { groupMusicPlacements, isMusicGlyphString } from '@/assets/js/notenFingerprint';
+import {
+    groupMusicPlacements,
+    isMusicGlyphString,
+    pageLineSegments,
+} from '@/assets/js/notenFingerprint';
 
 // --- Text-Normalisierung ---------------------------------------------------
 
@@ -309,7 +313,36 @@ async function textRunColors(page) {
 // PDF kommt aus vue-pdf-embed (eigene pdf.js-Instanz) – statt dafür eine
 // zweite pdf.js zu laden, stehen die Ids hier fest. Sie sind seit pdf.js 1.x
 // unverändert (die Tabelle wird nur hinten erweitert).
-const OPS = { save: 10, restore: 11, showText: 44, setFillRGBColor: 59 };
+// pageLineSegments (Taktstriche, notenFingerprint.js) braucht dazu die
+// Pfad-Operatoren.
+const OPS = {
+    save: 10,
+    restore: 11,
+    transform: 12,
+    moveTo: 13,
+    lineTo: 14,
+    curveTo: 15,
+    curveTo2: 16,
+    curveTo3: 17,
+    rectangle: 19,
+    showText: 44,
+    setFillRGBColor: 59,
+    paintFormXObjectBegin: 74,
+    paintFormXObjectEnd: 75,
+    constructPath: 91,
+};
+
+// Senkrechte Linien einer Seite mit Notensatz – daraus liest der
+// Notensatz-Abgleich die gedruckten Taktstriche. null, wenn die Seite keinen
+// Operator-Strom liefert; die Taktstrich-Prüfung entfällt dann.
+async function pageVerticalLines(page) {
+    if (typeof page.getOperatorList !== 'function') return null;
+    try {
+        return (await pageLineSegments(page, OPS)).vertical;
+    } catch {
+        return null;
+    }
+}
 
 // Zahl-Items (Lied-/Choralbuchnummer-Kandidaten) mit `grey` (true/false)
 // versehen. Zugeordnet wird über den Text: Das k-te Item mit Text „135" ist der
@@ -679,10 +712,14 @@ export async function extractPdfSongs(pdfDoc) {
             await extractPageItems(page);
         pageSizes[p] = { width, height };
         // Platzierte Notensätze der Seite (für den Abgleich gegen die DB-Datei).
-        const placements = groupMusicPlacements(musicItems, width, height).map((pl) => ({
+        let placements = groupMusicPlacements(musicItems, width, height).map((pl) => ({
             ...pl,
             page: p,
         }));
+        if (placements.length) {
+            const vlines = await pageVerticalLines(page);
+            if (vlines) placements = placements.map((pl) => ({ ...pl, vlines }));
+        }
 
         if (offPage.length) {
             clipped.push({

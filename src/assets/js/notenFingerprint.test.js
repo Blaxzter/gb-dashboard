@@ -1,5 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { isMusicGlyphString, splitStackedPlacement } from '@/assets/js/notenFingerprint';
+import {
+    barsOnStaves,
+    diffBars,
+    hasBarLines,
+    isMusicGlyphString,
+    splitStackedPlacement,
+} from '@/assets/js/notenFingerprint';
 
 // U+E000..U+F8FF = Private Use Area (dort liegt der Notensatz-Font). Wir
 // erzeugen die Glyphen über Codepoints, um keine unsichtbaren PUA-Zeichen im
@@ -74,5 +80,81 @@ describe('splitStackedPlacement', () => {
     it('liefert null, wenn nichts zu einer Datei passt', () => {
         const fremd = placementOf(layer(fpPage(60, 0xe500)));
         expect(splitStackedPlacement(fremd, cands)).toBe(null);
+    });
+});
+
+describe('Taktstriche', () => {
+    // Zwei Systeme wie bei Lied 65 (Systemhöhe 15.24 pt, 42.48 … 283.44 breit).
+    const staves = [
+        { top: 93, bottom: 108.24, x0: 42.48, x1: 283.44 },
+        { top: 137.4, bottom: 152.64, x0: 42.48, x1: 283.44 },
+    ];
+    const v = (x, y0, y1) => ({ x, y0, y1 });
+
+    it('erkennt Striche von der obersten bis zur untersten Linie, keine Hälse', () => {
+        const bars = barsOnStaves(
+            [
+                v(42.6, 93, 108.24), // Systemanfang
+                v(158.28, 93.1, 108.2), // Taktstrich (Rundung)
+                v(120, 97, 108.24), // Hals: endet unten, beginnt aber nicht oben
+                v(130, 85, 99), // Hals über dem System
+                v(400, 93, 108.24), // neben dem System (fremder Rahmen)
+                v(91.32, 137.4, 152.64),
+            ],
+            staves,
+        );
+        expect(bars).toEqual([
+            { x: 42.6, top: 93, bottom: 108.24 },
+            { x: 158.28, top: 93, bottom: 108.24 },
+            { x: 91.32, top: 137.4, bottom: 152.64 },
+        ]);
+    });
+
+    it('ein Strich über zwei Systeme hinweg (Akkolade) zählt einmal', () => {
+        expect(barsOnStaves([v(42.6, 93, 152.64)], staves)).toEqual([
+            { x: 42.6, top: 93, bottom: 152.64 },
+        ]);
+    });
+
+    it('Lied 65: alter Export mit Taktstrichen am Zeilenumbruch', () => {
+        // DB-Datei: System 1 endet offen, System 2 beginnt offen.
+        const fpBars = [
+            [42.6, 93, 108.24],
+            [158.28, 93, 108.24],
+            [91.32, 137.4, 152.64],
+        ];
+        // Druck: um (0, 14.17) platziert, Hälse/Striche um 0.5 pt gerückt, dazu
+        // Schlussstrich in System 1 und Anfangsstrich in System 2.
+        const dy = 14.17;
+        const print = barsOnStaves(
+            [
+                v(42.6, 93 + dy, 108.24 + dy),
+                v(158.78, 93 + dy, 108.24 + dy),
+                v(283.2, 93 + dy, 108.24 + dy),
+                v(42.6, 137.4 + dy, 152.64 + dy),
+                v(91.8, 137.4 + dy, 152.64 + dy),
+            ],
+            staves,
+            0,
+            dy,
+        );
+        const { extra, missing } = diffBars(print, fpBars, 0, dy);
+        expect(missing).toEqual([]);
+        expect(extra.map((b) => [b.x, Math.round(b.top * 100) / 100])).toEqual([
+            [283.2, 93],
+            [42.6, 137.4],
+        ]);
+    });
+
+    it('meldet fehlende Striche', () => {
+        const { extra, missing } = diffBars([], [[158.28, 93, 108.24]], 0, 0);
+        expect(extra).toEqual([]);
+        expect(missing).toEqual([{ x: 158.28, top: 93, bottom: 108.24 }]);
+    });
+
+    it('hasBarLines verlangt bars und Systembreite auf jeder Seite', () => {
+        expect(hasBarLines({ pages: [{ staves: [[1, 2, 3, 4]], bars: [] }] })).toBe(true);
+        expect(hasBarLines({ pages: [{ staves: [[1, 2]], bars: [] }] })).toBe(false);
+        expect(hasBarLines({ pages: [{ staves: [[1, 2, 3, 4]] }] })).toBe(false);
     });
 });

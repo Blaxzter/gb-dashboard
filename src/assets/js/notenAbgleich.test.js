@@ -224,13 +224,13 @@ describe('stavesFromLines', () => {
             line(y),
         );
         expect(stavesFromLines(lines)).toEqual([
-            { top: 48.6, bottom: 63.84 },
-            { top: 91.56, bottom: 106.8 },
+            { top: 48.6, bottom: 63.84, x0: 40, x1: 280 },
+            { top: 91.56, bottom: 106.8, x0: 40, x1: 280 },
         ]);
     });
     it('eine Volta-Klammer über dem System kostet das System nicht', () => {
         const lines = [44, 48.6, 52.44, 56.16, 60, 63.84].map((y) => line(y));
         lines[0] = line(40.5);
-        expect(stavesFromLines(lines)).toEqual([{ top: 48.6, bottom: 63.84 }]);
+        expect(stavesFromLines(lines)).toEqual([{ top: 48.6, bottom: 63.84, x0: 40, x1: 280 }]);
     });
 });
