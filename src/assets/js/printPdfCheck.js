@@ -22,6 +22,7 @@
 import { resolveLiednummer2026, similarity, status_mapping } from '@/assets/js/utils';
 import { buildFooter, melodyCopyrightPlacement } from '@/assets/js/authorFormat';
 import { isGenommen } from '@/assets/js/gesangbuchChecks';
+import { pageCoveredInk } from '@/assets/js/coveredInk';
 import {
     groupMusicPlacements,
     isMusicGlyphString,
@@ -337,6 +338,11 @@ const OPS = {
     endPath: 28,
     showText: 44,
     setFillRGBColor: 59,
+    setLineWidth: 2,
+    setGState: 9,
+    clip: 29,
+    eoClip: 30,
+    setFillColorN: 55,
     paintFormXObjectBegin: 74,
     paintFormXObjectEnd: 75,
     constructPath: 91,
@@ -344,13 +350,20 @@ const OPS = {
 
 // Vektorgrafik einer Seite mit Notensatz – daraus liest der Notensatz-Abgleich
 // die gedruckten Taktstriche (`vertical`) und die gefüllten Formen (`shapes`:
-// Liedtext unter den Noten, Bögen). null, wenn die Seite keinen Operator-Strom
-// liefert; beide Prüfungen entfallen dann.
+// Liedtext unter den Noten, Bögen) und die von weißen Flächen verdeckten
+// Stellen (`covered`, siehe coveredInk.js). null, wenn die Seite keinen
+// Operator-Strom liefert; die Prüfungen entfallen dann.
 async function pageVectors(page) {
     if (typeof page.getOperatorList !== 'function') return null;
     try {
         const { vertical, shapes } = await pageLineSegments(page, OPS);
-        return { vertical, shapes };
+        let covered = [];
+        try {
+            covered = await pageCoveredInk(page, OPS);
+        } catch {
+            covered = [];
+        }
+        return { vertical, shapes, covered };
     } catch {
         return null;
     }
@@ -702,7 +715,7 @@ function footerCarryOver(songLines, pageLines) {
 
 // Eine ganze PDF (PDFDocumentProxy von vue-pdf-embed/pdf.js) in Lieder zerlegen.
 // Rückgabe: { songs, pageCount, blankPages, introPages, outroPages, strayPages,
-// clipped, coveredNumbers, warnings }.
+// clipped, coveredNumbers, coveredInk, warnings }.
 export async function extractPdfSongs(pdfDoc) {
     const pageCount = pdfDoc.numPages;
     const songs = [];
@@ -710,6 +723,7 @@ export async function extractPdfSongs(pdfDoc) {
     const introPages = [];
     const clipped = []; // Text außerhalb der Seite – je Seite ein Eintrag.
     const coveredNumbers = []; // verdeckte alte Lied-/Choralbuchnummern – je Seite
+    const coveredInk = []; // von weißen Flächen verdeckter Notensatz – je Seite
     // Text-Seiten hinter einem abgeschlossenen Lied, die zu keinem Lied gehören
     // (Nachspann bzw. verirrte Seiten zwischen zwei Liedern).
     const orphanPages = [];
@@ -730,6 +744,7 @@ export async function extractPdfSongs(pdfDoc) {
         }));
         if (placements.length) {
             const vec = await pageVectors(page);
+            if (vec?.covered.length) coveredInk.push({ page: p, hits: vec.covered });
             if (vec)
                 placements = placements.map((pl) => ({
                     ...pl,
@@ -1053,6 +1068,7 @@ export async function extractPdfSongs(pdfDoc) {
         strayPages,
         clipped,
         coveredNumbers,
+        coveredInk,
         pageSizes,
         warnings: [],
     };
@@ -1199,6 +1215,7 @@ export function comparePrintPdf(extracted, dbSongs) {
         strayPages = [],
         clipped = [],
         coveredNumbers = [],
+        coveredInk = [],
     } = extracted;
 
     const byId = {};
@@ -1727,6 +1744,22 @@ export function comparePrintPdf(extracted, dbSongs) {
             {
                 okSummary: 'Keine verdeckten Nummern',
                 problemSummary: (i) => `${i.length} Seite(n) mit verdeckter Nummer`,
+            },
+        ),
+    );
+
+    // Weiße Flächen über dem Notensatz (Lied 164: ein Kasten am linken Rand
+    // deckt den Strich am Systemanfang halb ab, er wirkt zu dünn).
+    checks.push(
+        makeCheck(
+            'covered-ink',
+            CAT_COMPLETE,
+            'Notensatz von weißer Fläche verdeckt',
+            'Eine weiße Fläche (z. B. ein Rahmen mit weißem Hintergrund) liegt im Satz ÜBER dem Notensatz und deckt Striche oder Formen ab – im PDF ist die Linie richtig stark, gedruckt wirkt sie dünner oder fehlt. Die Fläche im Satz verschieben oder entfernen. Text-Glyphen (Notenköpfe, Schlüssel) werden hier nicht geprüft.',
+            coveredInk.flatMap((c) => coveredInkItems(c, pdfSongs, recognized)),
+            {
+                okSummary: 'Keine weißen Flächen über dem Notensatz',
+                problemSummary: (i) => `${i.length} Stelle(n) mit verdecktem Notensatz`,
             },
         ),
     );
@@ -2519,6 +2552,79 @@ function spacingBox(a, b, page) {
 }
 
 const fmtPt = (n) => n.toFixed(1).replace('.', ',');
+const fmtPt2 = (n) => n.toFixed(2).replace('.', ',');
+
+// Befunde einer Seite mit verdecktem Notensatz: einer je weißer Fläche.
+function coveredInkItems(c, pdfSongs, recognized) {
+    const ps = pdfSongs.find((s) => s.pages.includes(c.page));
+    const rec = ps ? recognized.find((r) => r.nummer === ps.nummer) : null;
+    const byCover = new Map();
+    for (const h of c.hits) {
+        const k = [h.cover.x0, h.cover.y0, h.cover.x1, h.cover.y1].map((v) => v.toFixed(2)).join();
+        if (!byCover.has(k)) byCover.set(k, []);
+        byCover.get(k).push(h);
+    }
+    return [...byCover.values()].map((hits) => {
+        const cov = hits[0].cover;
+        const thin = hits.filter((h) => h.visible > 0.02);
+        const gone = hits.filter((h) => h.visible != null && h.visible <= 0.02);
+        const goneLong = gone.filter((h) => h.length >= 2);
+        const goneEnds = gone.filter((h) => h.length < 2);
+        const other = hits.filter((h) => h.visible == null);
+        const parts = [];
+        if (thin.length) {
+            const w = Math.max(...thin.map((h) => h.width));
+            const v = Math.min(...thin.map((h) => h.visible));
+            parts.push(
+                `${thin.length} Strich${thin.length > 1 ? 'e' : ''} zum Teil abgedeckt – sichtbar bleiben ${fmtPt2(v)} von ${fmtPt2(w)} pt, ${thin.length > 1 ? 'sie wirken' : 'er wirkt'} zu dünn`,
+            );
+        }
+        if (goneLong.length) {
+            parts.push(
+                `${goneLong.length} Strich${goneLong.length > 1 ? 'e' : ''} ganz abgedeckt (fehl${goneLong.length > 1 ? 'en' : 't'} im Druck)`,
+            );
+        }
+        if (goneEnds.length) {
+            const len = Math.max(...goneEnds.map((h) => h.length));
+            parts.push(
+                `${goneEnds.length} Linie${goneEnds.length > 1 ? 'n' : ''} am Ende um bis zu ${fmtPt2(len)} pt gekürzt`,
+            );
+        }
+        if (other.length) {
+            parts.push(
+                `${other.length} Form${other.length > 1 ? 'en' : ''} des Notensatzes ganz oder teilweise übermalt`,
+            );
+        }
+        const rect = hits.reduce(
+            (r, h) => ({
+                x: Math.min(r.x, h.rect.x0),
+                y: Math.min(r.y, h.rect.y0),
+                x1: Math.max(r.x1, h.rect.x1),
+                y1: Math.max(r.y1, h.rect.y1),
+            }),
+            { x: Infinity, y: Infinity, x1: -Infinity, y1: -Infinity },
+        );
+        return {
+            sev: thin.length || goneLong.length ? 'error' : 'warning',
+            id: rec?.id ?? null,
+            nummer: ps?.nummer,
+            title: rec?.title || (ps ? `Lied ${ps.nummer}` : `Seite ${c.page}`),
+            detail:
+                `Seite ${c.page}: Eine weiße Fläche (x ${fmtPt(cov.x0)}–${fmtPt(cov.x1)} pt, y ${fmtPt(cov.y0)}–${fmtPt(cov.y1)} pt) liegt über dem Notensatz: ` +
+                parts.join('; '),
+            // Etwas Rand: Der verdeckte Streifen ist oft nur 0,2 pt breit.
+            loc: {
+                page: c.page,
+                rect: {
+                    x: rect.x - 3,
+                    y: rect.y - 3,
+                    w: rect.x1 - rect.x + 6,
+                    h: rect.y1 - rect.y + 6,
+                },
+            },
+        };
+    });
+}
 
 // Absatzabstand aller nummerierten Textstrophen eines Liedes prüfen (Soll 9 pt).
 function checkVerseSpacing(ps, lied, { verseSpacing }) {
