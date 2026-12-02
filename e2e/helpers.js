@@ -1,4 +1,31 @@
 import { expect } from '@playwright/test';
+import { loadEnv } from 'vite';
+
+// Dieselben VITE_*-Werte, die der Dev-Server der App injiziert.
+const env = loadEnv('development', process.cwd(), 'VITE_');
+
+// Rollen, die der Router für die Notentext-Seiten verlangt (VITE_NOTENTEXT_ROLES).
+export const notentextRoles = (env.VITE_NOTENTEXT_ROLES || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+// Die Rollen-Sperre der Notentext-Seiten ist rein clientseitig: der Router
+// vergleicht `role.name` aus `/users/me` mit VITE_NOTENTEXT_ROLES. Die Konten
+// hinter den statischen Tokens haben keine Rolle (`/users/me` liefert
+// `role: null`), kämen also nie auf diese Seiten. Darum wird hier nur die Rolle
+// in der ECHTEN Antwort ersetzt; alle Daten kommen weiter aus dem Backend, mit
+// den Rechten des Tokens. `roleName = null` spielt einen Nutzer ohne Rolle.
+export async function setUserRole(page, roleName) {
+    await page.route(/\/users\/me(\?|$)/, async (route) => {
+        const response = await route.fetch();
+        const json = await response.json();
+        if (json?.data) {
+            json.data.role = roleName ? { ...(json.data.role ?? {}), name: roleName } : null;
+        }
+        await route.fulfill({ response, json });
+    });
+}
 
 // Bootstrap eines eingeloggten Zustands über den statischen Token, OHNE
 // interaktives Login: die App liest VITE_AUTH_TOKEN aus .env; wir setzen nur die
