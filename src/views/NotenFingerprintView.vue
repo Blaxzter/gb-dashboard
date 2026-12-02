@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import axios from '@/assets/js/axiossConfig';
 import { hasBarLines, hasStaffLines, isFingerprintUsable } from '@/assets/js/notenFingerprint';
 import { fingerprintFromPdfBytes } from '@/assets/js/notenFingerprintLoader';
+import { useAppStore } from '@/store/app';
 
 // Superadmin-Werkzeug: Notensatz-Fingerabdrücke pflegen.
 //
@@ -19,6 +20,7 @@ import { fingerprintFromPdfBytes } from '@/assets/js/notenFingerprintLoader';
 // behebbar, ohne Token und Kommandozeile.
 
 const base = import.meta.env.VITE_BACKEND_URL;
+const store = useAppStore();
 
 const loading = ref(false);
 const running = ref(false);
@@ -111,9 +113,14 @@ async function recompute() {
                 await axios.patch(`${base}/items/gesangbuchlied/${row.id}`, {
                     notentext_fingerprint: fp,
                 });
-                // Lokal nachziehen, damit die Zählung sofort stimmt.
+                // Lokal nachziehen, damit die Zählung sofort stimmt – und im
+                // App-Store, sonst prüft der Druck-Check im selben Tab bis zum
+                // Neuladen weiter gegen den alten Fingerabdruck (z. B. ohne
+                // Taktstriche, dann entfällt die Taktstrich-Prüfung still).
                 const local = lieder.value.find((l) => l.id === row.id);
                 if (local) local.notentext_fingerprint = fp;
+                const stored = store.gesangbuchlied?.find((l) => l.id === row.id);
+                if (stored) stored.notentext_fingerprint = fp;
                 written++;
             } catch (e) {
                 failed.push({ ...row, message: e?.message || String(e) });
