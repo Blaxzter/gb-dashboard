@@ -16,6 +16,7 @@
 
 import _ from 'lodash';
 import { status_mapping } from '@/assets/js/utils';
+import { buildFooter } from '@/assets/js/authorFormat';
 import { isFingerprintUsable } from '@/assets/js/notenFingerprint';
 import {
     compareAbgleich,
@@ -359,6 +360,154 @@ function whitespaceRaender(value) {
     if (vorne) return 'beginnt mit Leerzeichen';
     if (hinten) return 'endet mit Leerzeichen';
     return null;
+}
+
+// --- Footer: Schreibweise nach Doppelpunkt & Übersetzungs-Schema --------------
+//
+// Beschluss der Korrektoren (Daniel Stolpe, 2026-12-09): Das erste Wort nach
+// einem Doppelpunkt im Footer wird großgeschrieben – „Text: Unbekannt“,
+// „Melodie: Um 1770“, „Melodie: Bei Johann König 1787“. Geprüft wird der fertig
+// gebaute Footer (buildFooter), damit auch Präfixe, Suffixe und Zusatz-Suffixe
+// erfasst sind.
+//
+// Übersetzungen (Ulrike und Rainer) folgen durchgehend dem Schema
+//   Text: AUTOR LEBENSDATEN „TITEL DES ORIGINALS“
+//   Dt. Text: AUTOR LEBENSDATEN      bzw.   Engl. Text: AUTOR LEBENSDATEN
+//   Melodie: …
+//   © …
+// Technisch steckt „⏎Dt. Text:“ im Suffix des (letzten) Textautors und der
+// Übersetzer ist dessen Ursprungsautor.
+
+// Erlaubte Bezeichnungen der Übersetzungs-Zeile (am Zeilenanfang).
+const UEBERSETZUNG_LABEL_REGEX = /^(?:Dt|Engl)\. Text:/;
+// Abweichende Schreibweisen einer Übersetzungs-Zeile: „Deutscher Text:“,
+// „dt. Text:“, „Übersetzung:“, „Englischer Text:“ …
+const UEBERSETZUNG_LABEL_VARIANTE_REGEX =
+    /(?:^|[\s;,])((?:dt\.?|deutsch(?:er)?|engl\.?|englisch(?:er)?|übersetzung|übertragung)(?: text)?):/iu;
+// Originaltitel am Ende der Text-Zeile: „…“ (bzw. mit ” oder " geschlossen).
+const ORIGINALTITEL_AM_ENDE_REGEX = /„[^„]+[“”"]\s*$/u;
+const ZITAT_REGEX = /„[^„]+[“”"]/u;
+// Lebensdaten eines Autors: (1798–1874), (1989), (um 1485–nach 1546), (–1874).
+const LEBENSDATEN_REGEX = /\([^()]*\d{3,4}[^()]*\)/;
+// Hinweise auf eine Übersetzung, die NICHT im Schema steht – etwa „nach dem
+// lateinischen „Adeste fideles““ oder „nach dem tschechischen Weihnachtslied „…““.
+// Das Adjektiv ist kleingeschrieben – „nach dem Gedicht „…““ (deutsches Original)
+// fällt so nicht darunter. Ohne i-Flag: das würde \p{Ll} auch Großbuchstaben
+// matchen lassen.
+const UEBERSETZUNG_HINWEIS_REGEX =
+    /nach (?:dem|der|einem|einer) \p{Ll}[\p{L}-]*(?:\s+\p{L}+)?\s+„|[Üü]bersetz|[Üü]bertrag|aus dem \p{Ll}+ischen/u;
+
+// Erstes Zeichen eines Wortes nach einem Doppelpunkt: führende Anführungszeichen
+// und Klammern überspringen. Liefert den Rest der Zeile ab dem Wort.
+const NACH_DOPPELPUNKT_REGEX = /:[ \t ]+[„‚"'(\[]*(\S+)/gu;
+
+// Alle Stellen im Footer, an denen nach einem Doppelpunkt ein kleingeschriebenes
+// Wort folgt. Zahlen („Melodie: 1751 bei …“) sind in Ordnung.
+export function kleinNachDoppelpunkt(footer) {
+    const funde = [];
+    String(footer || '')
+        .split('\n')
+        .forEach((zeile) => {
+            for (const m of zeile.matchAll(NACH_DOPPELPUNKT_REGEX)) {
+                const wort = m[1];
+                if (/^\p{Ll}/u.test(wort)) funde.push({ zeile, wort });
+            }
+        });
+    return funde;
+}
+
+// Woher kommt ein Wort im Footer? Durchsucht die Autorenfelder (Präfix, Vor-,
+// Nachname, Suffix) und die liedspezifischen Zusatz-Suffixe nach einem Feld, das
+// mit dem Wort beginnt bzw. es direkt hinter einem Doppelpunkt enthält.
+function footerQuelle(lied, wort) {
+    const beginntMit = (wert) => {
+        const v = String(wert ?? '').trim();
+        if (!v) return false;
+        if (v.startsWith(wort)) return true;
+        return v.split(/:[ \t]+/).slice(1).some((teil) => teil.startsWith(wort));
+    };
+    const felder = [
+        ['autorPrefix', 'Präfix'],
+        ['vorname', 'Vorname'],
+        ['nachname', 'Nachname'],
+        ['autorSuffix', 'Suffix'],
+    ];
+    const seiten = [
+        ['Textautor', lied?.text?.authors],
+        ['Melodieautor', lied?.melodie?.authors],
+    ];
+    for (const [seite, autoren] of seiten) {
+        for (const a of autoren || []) {
+            for (const [feld, label] of felder) {
+                if (beginntMit(a?.[feld])) {
+                    return `${label} von ${seite} #${a.autor_id ?? a.id} „${autorName(a)}“`;
+                }
+            }
+        }
+    }
+    if (beginntMit(lied?.textAutorExtraSuffix)) return 'Zusatz-Suffix Textautor (am Lied)';
+    if (beginntMit(lied?.melodieAutorExtraSuffix)) return 'Zusatz-Suffix Melodieautor (am Lied)';
+    return null;
+}
+
+// Prüft die Übersetzungs-Zeilen eines Footers gegen das Schema. Liefert eine
+// Liste von Problemen (leer = in Ordnung bzw. keine Übersetzung).
+export function uebersetzungsSchemaProbleme(footer) {
+    const zeilen = String(footer || '').split('\n');
+    const probleme = [];
+
+    zeilen.forEach((zeile, i) => {
+        // Abweichende Bezeichnung irgendwo in der Zeile („Deutscher Text:“ …).
+        const variante = zeile.match(UEBERSETZUNG_LABEL_VARIANTE_REGEX);
+        const erlaubtAmAnfang = UEBERSETZUNG_LABEL_REGEX.test(zeile);
+        if (variante && !(erlaubtAmAnfang && zeile.indexOf(variante[1]) === 0)) {
+            const label = variante[1];
+            if (/^(?:Dt|Engl)\. Text$/.test(label)) {
+                probleme.push(`„${label}:“ steht nicht am Zeilenanfang: „${zeile}“`);
+            } else {
+                probleme.push(
+                    `Bezeichnung „${label}:“ statt „Dt. Text:“ bzw. „Engl. Text:“: „${zeile}“`,
+                );
+            }
+        }
+        if (!erlaubtAmAnfang) return;
+
+        const vorher = zeilen[i - 1] || '';
+        if (!/^Text:/.test(vorher)) {
+            probleme.push(
+                `„${zeile.split(':')[0]}:“-Zeile folgt nicht direkt auf die „Text:“-Zeile`,
+            );
+        } else {
+            if (!ORIGINALTITEL_AM_ENDE_REGEX.test(vorher)) {
+                probleme.push(`Originaltitel „…“ fehlt am Ende der Text-Zeile: „${vorher}“`);
+            }
+            if (!LEBENSDATEN_REGEX.test(vorher)) {
+                probleme.push(`Lebensdaten des Originalautors fehlen: „${vorher}“`);
+            }
+        }
+        if (ZITAT_REGEX.test(zeile)) {
+            probleme.push(
+                `Titel in der Übersetzungs-Zeile – der Originaltitel gehört in die Text-Zeile: „${zeile}“`,
+            );
+        }
+        if (!LEBENSDATEN_REGEX.test(zeile)) {
+            probleme.push(`Lebensdaten des Übersetzers fehlen: „${zeile}“`);
+        }
+    });
+    return probleme;
+}
+
+// Text-Zeile, die nach einer Übersetzung aussieht, aber ohne „Dt./Engl. Text:“-
+// Zeile auskommt (z. B. „nach dem lateinischen „Adeste fideles““). null, wenn
+// nichts auffällt.
+export function uebersetzungAusserhalbSchema(footer) {
+    const zeilen = String(footer || '').split('\n');
+    if (zeilen.some((z) => UEBERSETZUNG_LABEL_REGEX.test(z))) return null;
+    return (
+        zeilen.find(
+            (z) => /^Text(?: und Melodie)?:/.test(z) && UEBERSETZUNG_HINWEIS_REGEX.test(z),
+        ) || null
+    );
 }
 
 function songItem(lied, detail) {
@@ -1272,6 +1421,82 @@ export const CHECKS = [
                 items.length === 0
                     ? 'Alle genommenen Lieder mit „Nach Eberhard Köhler“ haben „Text geändert“ gesetzt.'
                     : `${items.length} genommene(s) Lied(er) mit „Nach Eberhard Köhler“, aber ohne „Text geändert“.`,
+                items,
+            );
+        },
+    },
+    // ===== Footer =====
+    {
+        id: 'footer-gross-nach-doppelpunkt',
+        category: 'Footer',
+        title: 'Großschreibung nach Doppelpunkt im Footer',
+        description:
+            'Beschluss für den gesamten Liederteil: Das erste Wort nach einem Doppelpunkt in den Anmerkungen/im Footer wird großgeschrieben – „Text: Unbekannt“, „Text: Überliefert“, „Text: Nach Eberhard Köhler“, „Melodie: Um 1770“, „Melodie: Bei Johann König 1787“. Geprüft wird der fertig gebaute Footer jedes genommenen Liedes; Zahlen nach dem Doppelpunkt sind in Ordnung. Die Angabe „Quelle“ nennt das Feld, das geändert werden muss – ein Autor kann an mehreren Liedern hängen.',
+        run({ genommen }) {
+            const items = [];
+            genommen.forEach((l) => {
+                kleinNachDoppelpunkt(buildFooter(l)).forEach(({ zeile, wort }) => {
+                    const quelle = footerQuelle(l, wort);
+                    items.push(
+                        songItem(
+                            l,
+                            `„${zeile}“ – „${wort}“ klein${quelle ? ` · Quelle: ${quelle}` : ''}`,
+                        ),
+                    );
+                });
+            });
+            return result(
+                items.length === 0,
+                'warning',
+                items.length === 0
+                    ? 'In allen Footern beginnt das Wort nach dem Doppelpunkt groß.'
+                    : `${items.length} Stelle(n) mit kleinem Wortanfang nach Doppelpunkt im Footer.`,
+                items,
+            );
+        },
+    },
+    {
+        id: 'footer-uebersetzung-schema',
+        category: 'Footer',
+        title: 'Übersetzungen nach dem Footer-Schema',
+        description:
+            'Übersetzte Lieder folgen durchgehend dem Schema „Text: AUTOR LEBENSDATEN „TITEL DES ORIGINALS““, darunter „Dt. Text: AUTOR LEBENSDATEN“ bzw. „Engl. Text: AUTOR LEBENSDATEN“, dann „Melodie: …“ und das Copyright. Gemeldet werden Footer mit abweichender Bezeichnung („Deutscher Text:“, „Übersetzung:“ …), einer Übersetzungs-Zeile, die nicht direkt auf die Text-Zeile folgt, fehlendem Originaltitel am Ende der Text-Zeile, einem Titel in der Übersetzungs-Zeile oder fehlenden Lebensdaten.',
+        run({ genommen }) {
+            const items = [];
+            genommen.forEach((l) => {
+                uebersetzungsSchemaProbleme(buildFooter(l)).forEach((p) =>
+                    items.push(songItem(l, p)),
+                );
+            });
+            return result(
+                items.length === 0,
+                'warning',
+                items.length === 0
+                    ? 'Alle Übersetzungen im Footer folgen dem Schema.'
+                    : `${items.length} Abweichung(en) vom Übersetzungs-Schema im Footer.`,
+                items,
+            );
+        },
+    },
+    {
+        id: 'footer-uebersetzung-ausserhalb-schema',
+        category: 'Footer',
+        title: 'Übersetzungen ohne „Dt. Text:“/„Engl. Text:“-Zeile',
+        description:
+            'Hinweis (kein Fehler): Die Text-Zeile klingt nach einer Übersetzung („nach dem lateinischen „…““, „nach dem tschechischen Weihnachtslied „…““, „übersetzt“, „übertragen“ …), der Footer hat aber keine eigene „Dt. Text:“- bzw. „Engl. Text:“-Zeile. Ein Mensch prüft, ob das Lied auf das Schema „Text: AUTOR LEBENSDATEN „TITEL DES ORIGINALS““ + „Dt. Text: AUTOR LEBENSDATEN“ umgestellt werden soll – bei unbekanntem Originalautor bleibt die bisherige Form evtl. die bessere.',
+        run({ genommen }) {
+            const items = genommen
+                .map((l) => {
+                    const zeile = uebersetzungAusserhalbSchema(buildFooter(l));
+                    return zeile ? songItem(l, zeile) : null;
+                })
+                .filter(Boolean);
+            return result(
+                items.length === 0,
+                'info',
+                items.length === 0
+                    ? 'Keine Übersetzung außerhalb des Schemas gefunden.'
+                    : `${items.length} genommene(s) Lied(er) mit Übersetzungs-Hinweis, aber ohne „Dt./Engl. Text:“-Zeile.`,
                 items,
             );
         },

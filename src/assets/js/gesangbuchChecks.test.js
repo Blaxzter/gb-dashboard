@@ -1,5 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { isGenommen, isRein, isReinWenn, runChecks } from '@/assets/js/gesangbuchChecks';
+import {
+    isGenommen,
+    isRein,
+    isReinWenn,
+    kleinNachDoppelpunkt,
+    runChecks,
+    uebersetzungAusserhalbSchema,
+    uebersetzungsSchemaProbleme,
+} from '@/assets/js/gesangbuchChecks';
 
 describe('isGenommen', () => {
     it('true nur bei status "accepted"', () => {
@@ -623,5 +631,105 @@ describe('Check „Lieder einer Melodie stehen in derselben Tonart“', () => {
         expect(r.items.map((i) => i.detail)).toEqual([
             'Melodie 186 „Ja, heilig wird ein solches Wandern“: Tonart nicht prüfbar – Notensatz-Fingerabdruck fehlt oder ist veraltet',
         ]);
+    });
+});
+
+describe('Footer: Großschreibung nach Doppelpunkt', () => {
+    it('findet kleine Wortanfänge, lässt Zahlen und Großschreibung durch', () => {
+        expect(
+            kleinNachDoppelpunkt(
+                'Text: Unbekannt\nMelodie: aus dem Libanon\nMusik © Verlag: bei X',
+            ).map((f) => f.wort),
+        ).toEqual(['aus', 'bei']);
+        expect(kleinNachDoppelpunkt('Melodie: 1751 bei John Francis Wade')).toEqual([]);
+        expect(kleinNachDoppelpunkt('Text: „überliefert“')[0].wort).toBe('überliefert“');
+    });
+
+    it('meldet genommene Lieder samt Quelle (Autorenfeld)', () => {
+        const r = runChecks([
+            {
+                id: 1,
+                status: 'accepted',
+                liednummer2026: '154',
+                titel: 'Erschein, du Heilger Geist',
+                text: { authors: [{ autor_id: 5, vorname: 'Dieter', nachname: 'Trautwein' }] },
+                melodie: { authors: [{ autor_id: 230, nachname: 'aus dem Libanon' }] },
+            },
+            {
+                id: 2,
+                status: 'accepted',
+                liednummer2026: '1',
+                text: { authors: [{ autor_id: 6, nachname: 'Unbekannt' }] },
+                melodie: { authors: [{ autor_id: 7, autorPrefix: 'Um', nachname: '1770' }] },
+            },
+        ]).find((c) => c.id === 'footer-gross-nach-doppelpunkt');
+        expect(r.status).toBe('warning');
+        expect(r.items.map((i) => i.detail)).toEqual([
+            '„Melodie: aus dem Libanon“ – „aus“ klein · Quelle: Nachname von Melodieautor #230 „aus dem Libanon“',
+        ]);
+    });
+});
+
+describe('Footer: Übersetzungs-Schema', () => {
+    const OK = [
+        'Text: Henry Francis Lyte (1793–1847) „Abide with me“',
+        'Dt. Text: Theodor Werner (1892–1973) © Lutherischer Weltbund, Genf',
+        'Melodie: William Henry Monk (1823–1889)',
+    ].join('\n');
+
+    it('akzeptiert das Schema (Dt. und Engl.) und Footer ohne Übersetzung', () => {
+        expect(uebersetzungsSchemaProbleme(OK)).toEqual([]);
+        expect(uebersetzungsSchemaProbleme(OK.replace('Dt. Text', 'Engl. Text'))).toEqual([]);
+        expect(uebersetzungsSchemaProbleme('Text: A (1900)\nMelodie: B (1800)')).toEqual([]);
+    });
+
+    it('meldet abweichende Bezeichnung', () => {
+        expect(uebersetzungsSchemaProbleme(OK.replace('Dt. Text', 'Deutscher Text'))).toEqual([
+            'Bezeichnung „Deutscher Text:“ statt „Dt. Text:“ bzw. „Engl. Text:“: „Deutscher Text: Theodor Werner (1892–1973) © Lutherischer Weltbund, Genf“',
+        ]);
+    });
+
+    it('meldet „Dt. Text:“ mitten in der Text-Zeile', () => {
+        const p = uebersetzungsSchemaProbleme(
+            'Text: Henry Francis Lyte (1793–1847) „Abide with me“ Dt. Text: Theodor Werner (1892–1973)',
+        );
+        expect(p).toHaveLength(1);
+        expect(p[0]).toMatch(/^„Dt. Text:“ steht nicht am Zeilenanfang/);
+    });
+
+    it('meldet fehlenden Originaltitel, Titel in der Übersetzungs-Zeile und fehlende Lebensdaten', () => {
+        const p = uebersetzungsSchemaProbleme(
+            'Text: Henry Francis Lyte (1793–1847)\nDt. Text: Theodor Werner „Bleib bei mir“',
+        );
+        expect(p).toEqual([
+            'Originaltitel „…“ fehlt am Ende der Text-Zeile: „Text: Henry Francis Lyte (1793–1847)“',
+            'Titel in der Übersetzungs-Zeile – der Originaltitel gehört in die Text-Zeile: „Dt. Text: Theodor Werner „Bleib bei mir““',
+            'Lebensdaten des Übersetzers fehlen: „Dt. Text: Theodor Werner „Bleib bei mir““',
+        ]);
+    });
+
+    it('meldet eine Übersetzungs-Zeile, die nicht auf die Text-Zeile folgt', () => {
+        expect(
+            uebersetzungsSchemaProbleme('Melodie: X (1900)\nDt. Text: Theodor Werner (1892–1973)'),
+        ).toEqual(['„Dt. Text:“-Zeile folgt nicht direkt auf die „Text:“-Zeile']);
+    });
+
+    it('erkennt Übersetzungen außerhalb des Schemas, aber kein deutsches Gedicht', () => {
+        expect(
+            uebersetzungAusserhalbSchema(
+                'Text: Friedrich Heinrich Ranke (1798–1876) nach dem lateinischen „Adeste fideles“',
+            ),
+        ).toMatch(/lateinischen/);
+        expect(
+            uebersetzungAusserhalbSchema(
+                'Text: Leitmeritz 1844 nach dem tschechischen Weihnachtslied „Narodil se Kristus pán“',
+            ),
+        ).toMatch(/tschechischen/);
+        expect(
+            uebersetzungAusserhalbSchema(
+                'Text: Dietrich Bonhoeffer (1906–1945) nach dem Gedicht „Von guten Mächten wunderbar geborgen“',
+            ),
+        ).toBeNull();
+        expect(uebersetzungAusserhalbSchema(OK)).toBeNull();
     });
 });
