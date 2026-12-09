@@ -3,6 +3,7 @@ import {
     status_mapping,
     resolveLiednummer2026,
     formatStrophenForExport,
+    strophenListeForExport,
     similarity,
 } from '@/assets/js/utils';
 
@@ -42,6 +43,20 @@ describe('formatStrophenForExport', () => {
         expect(formatStrophenForExport([{ strophe: 'nur eine' }])).toBe('');
         expect(formatStrophenForExport([])).toBe('');
         expect(formatStrophenForExport(null)).toBe('');
+    });
+});
+
+describe('strophenListeForExport', () => {
+    it('liefert alle Strophen inkl. Strophe 1 einzeln, ohne ¬ und Mehrfach-Whitespace', () => {
+        const strophen = [{ strophe: 'Lo¬be den\n  Her¬ren' }, { strophe: 'zwei' }];
+        expect(strophenListeForExport(strophen)).toEqual(['Lobe den Herren', 'zwei']);
+    });
+    it('behält leere Strophen in der Mitte, kürzt leere am Ende', () => {
+        const strophen = [{ strophe: 'eins' }, { strophe: ' ' }, { strophe: 'drei' }, {}];
+        expect(strophenListeForExport(strophen)).toEqual(['eins', '', 'drei']);
+    });
+    it('leer ohne Strophen', () => {
+        expect(strophenListeForExport(null)).toEqual([]);
     });
 });
 

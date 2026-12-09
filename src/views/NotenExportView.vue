@@ -9,7 +9,7 @@ import 'svg2pdf.js';
 import JSZip from 'jszip';
 import { formatAuthors, buildFooter } from '@/assets/js/authorFormat';
 import { isGenommen } from '@/assets/js/gesangbuchChecks';
-import { formatStrophenForExport } from '@/assets/js/utils';
+import { formatStrophenForExport, strophenListeForExport } from '@/assets/js/utils';
 import GesangbuchLiedComponent from '@/components/SongRelated/GesangbuchLiedComponent.vue';
 
 const store = useAppStore();
@@ -25,6 +25,17 @@ const hide_already_exported = ref(false);
 const only_accepted = ref(true);
 const trim_whitespace = ref(false);
 const trim_padding = ref(8);
+// Export-Art: 'zip' = Notenbilder (PDF) + CSV mit Dateipfaden wie bisher,
+// 'csv' = nur eine CSV des Gesamtbuchs mit einer Spalte pro Strophe (inkl.
+// Strophe 1), ohne Notenbilder und ohne Dateipfade (für Jethros Satz-Skript,
+// 2026-12-09). Im CSV-Modus sind auch Lieder ohne
+// Notentext exportierbar.
+const export_mode = ref('zip');
+const csv_only = computed(() => export_mode.value === 'csv');
+
+function isExportable(lied) {
+    return csv_only.value || !!lied?.notentext;
+}
 
 const exporting = ref(false);
 const progress = ref({ done: 0, total: 0, current: '' });
@@ -270,13 +281,13 @@ const stats = computed(() => {
     return { total, with_notentext, without };
 });
 
-const exportable_count = computed(() => filtered_lieder.value.filter((l) => !!l.notentext).length);
+const exportable_count = computed(() => filtered_lieder.value.filter(isExportable).length);
 
 const selected_ids = ref(new Set());
 const last_clicked_id = ref(null);
 
 const exportable_filtered_ids = computed(() =>
-    filtered_lieder.value.filter((l) => !!l.notentext).map((l) => l.id),
+    filtered_lieder.value.filter(isExportable).map((l) => l.id),
 );
 
 const selected_count = computed(
@@ -419,7 +430,7 @@ function exportRangeText(ids) {
 // Die Lieder, die tatsächlich exportiert/heruntergeladen werden (im Filter, mit
 // Notentext und ausgewählt) – identische Auswahl wie in runExport().
 const export_candidates = computed(() =>
-    filtered_lieder.value.filter((l) => !!l.notentext && selected_ids.value.has(l.id)),
+    filtered_lieder.value.filter((l) => isExportable(l) && selected_ids.value.has(l.id)),
 );
 
 // Höchste vergebene Liednummer 2026 über ALLE Lieder (nicht nur die
@@ -610,9 +621,9 @@ function toggleSelected(id) {
 
 function onRowCheckboxClick(id, event) {
     const lied = all_lieder.value.find((l) => l.id === id);
-    if (!lied || !lied.notentext) return;
+    if (!lied || !isExportable(lied)) return;
 
-    const visibleIds = filtered_lieder.value.filter((l) => !!l.notentext).map((l) => l.id);
+    const visibleIds = exportable_filtered_ids.value;
 
     if (
         event.shiftKey &&
@@ -663,6 +674,23 @@ watch(
     { immediate: true },
 );
 
+// Wechsel der Export-Art: Für das Gesamtbuch als CSV auch Lieder ohne Notentext
+// zeigen und alle Lieder im Filter auswählen; beim Zurückwechseln den
+// Notentext-Filter wiederherstellen, falls er hier umgestellt wurde.
+let filter_status_before_csv = null;
+watch(export_mode, (mode) => {
+    if (mode === 'csv') {
+        if (filter_status.value === 'set') {
+            filter_status_before_csv = filter_status.value;
+            filter_status.value = 'all';
+        }
+        selected_ids.value = new Set([...selected_ids.value, ...exportable_filtered_ids.value]);
+    } else if (filter_status_before_csv) {
+        filter_status.value = filter_status_before_csv;
+        filter_status_before_csv = null;
+    }
+});
+
 function safeFilename(s) {
     return (s || 'lied')
         .replace(/[\\/:*?"<>|]/g, '_')
@@ -677,6 +705,8 @@ function csvEscape(value) {
     return s;
 }
 
+// CSV im ZIP (Noten-Export): Strophe 1 steht unter den Noten im PDF, daher nur
+// die Strophen ab 2 – plus Pfade der mitgelieferten PDFs.
 const CSV_HEADERS = [
     'liednummer2026',
     'choralbuchnummer',
@@ -689,12 +719,55 @@ const CSV_HEADERS = [
     'pdf-path_2',
 ];
 
-function buildCsv(rows) {
-    const lines = [CSV_HEADERS.join(',')];
+// Reine CSV des Gesamtbuchs: erst die festen Spalten, dahinter eine Spalte pro
+// Strophe (strophe1 … stropheN, N = meiste Strophen im Export). So stehen die
+// variabel vielen Strophen-Spalten am Ende. Keine Dateien, keine Dateipfade.
+const CSV_HEADERS_GESAMTBUCH_FEST = [
+    'liednummer2026',
+    'choralbuchnummer',
+    'titel',
+    'text_autoren',
+    'melodie_autoren',
+    'footer',
+];
+
+function buildCsv(rows, headers = CSV_HEADERS) {
+    const lines = [headers.join(',')];
     rows.forEach((r) => {
-        lines.push(CSV_HEADERS.map((h) => csvEscape(r[h])).join(','));
+        lines.push(headers.map((h) => csvEscape(r[h])).join(','));
     });
     return '﻿' + lines.join('\n');
+}
+
+// Lied-Metadaten einer CSV-Zeile – gemeinsam für ZIP- und reinen CSV-Export.
+function liedCsvRow(lied) {
+    return {
+        liednummer2026: padLiednummer2026(resolved2026(lied)),
+        choralbuchnummer: lied.melodie?.choralbuchNummer || '',
+        titel: lied.titel || '',
+        strophen: formatStrophenForExport(lied.text?.strophenEinzeln),
+        text_autoren: formatAuthors(lied.text?.authors, lied.text?.copyright),
+        melodie_autoren: formatAuthors(
+            lied.melodie?.authors,
+            lied.melodie?.copyright,
+            lied.copyright,
+        ),
+        footer: buildFooter(lied),
+    };
+}
+
+function exportTimestamp() {
+    return new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
+}
+
+function downloadBlob(blob, filename) {
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
 }
 
 function resolveLiednummer2026(lied, liednummer2026ById) {
@@ -888,7 +961,7 @@ async function onExportClick() {
         freshness_dialog.value = true;
         return;
     }
-    runExport();
+    startExport();
 }
 
 // „Daten neu laden" aus der Frische-Warnung: alles frisch holen und erneut prüfen.
@@ -912,7 +985,45 @@ async function reloadAndRecheck() {
 
 function exportAnyway() {
     freshness_dialog.value = false;
-    runExport();
+    startExport();
+}
+
+function startExport() {
+    if (csv_only.value) runCsvExport();
+    else runExport();
+}
+
+// Reiner CSV-Export (Gesamtbuch): eine CSV-Datei mit allen Strophen, ohne
+// Notenbilder und ohne Dateipfade. Kein Eintrag im Export-Log – das verfolgt
+// nur ausgelieferte Notenbilder.
+function runCsvExport() {
+    error_msg.value = '';
+    const candidates = export_candidates.value;
+    if (candidates.length === 0) {
+        error_msg.value = 'Keine Lieder ausgewählt.';
+        return;
+    }
+    let maxStrophen = 0;
+    const rows = candidates.map((lied) => {
+        const row = liedCsvRow(lied);
+        const strophen = strophenListeForExport(lied.text?.strophenEinzeln);
+        strophen.forEach((text, i) => {
+            row[`strophe${i + 1}`] = text;
+        });
+        maxStrophen = Math.max(maxStrophen, strophen.length);
+        return row;
+    });
+    const headers = [
+        ...CSV_HEADERS_GESAMTBUCH_FEST,
+        ...Array.from({ length: maxStrophen }, (_, i) => `strophe${i + 1}`),
+    ];
+    const csv = buildCsv(rows, headers);
+    downloadBlob(
+        new Blob([csv], { type: 'text/csv;charset=utf-8' }),
+        `gesangbuch-export_${exportTimestamp()}.csv`,
+    );
+    snackbar_message.value = `CSV-Export fertig: ${candidates.length} Lied(er)`;
+    snackbar.value = true;
 }
 
 async function runExport() {
@@ -943,21 +1054,7 @@ async function runExport() {
         const pageFileIds = [lied.notentext];
         if (lied.notentext_seite2) pageFileIds.push(lied.notentext_seite2);
 
-        const row = {
-            liednummer2026,
-            choralbuchnummer: lied.melodie?.choralbuchNummer || '',
-            titel: lied.titel || '',
-            strophen: formatStrophenForExport(lied.text?.strophenEinzeln),
-            text_autoren: formatAuthors(lied.text?.authors, lied.text?.copyright),
-            melodie_autoren: formatAuthors(
-                lied.melodie?.authors,
-                lied.melodie?.copyright,
-                lied.copyright,
-            ),
-            footer: buildFooter(lied),
-            'pdf-path_1': '',
-            'pdf-path_2': '',
-        };
+        const row = { ...liedCsvRow(lied), 'pdf-path_1': '', 'pdf-path_2': '' };
 
         const hosts = [];
         let pdfOk = false;
@@ -1047,14 +1144,7 @@ async function runExport() {
     zip.file('export.json', JSON.stringify(meta, null, 2));
 
     const zipBlob = await zip.generateAsync({ type: 'blob' });
-    const ts = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(zipBlob);
-    a.download = `notentext-export_${ts}.zip`;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+    downloadBlob(zipBlob, `notentext-export_${exportTimestamp()}.zip`);
 
     // Export-Log in Directus schreiben (Issue #22) – nur die erfolgreich
     // exportierten IDs. data_created/user_created setzt der Server. Schlägt das
@@ -1191,23 +1281,25 @@ function formatDate(iso) {
                     hide-details
                     density="comfortable"
                 />
-                <v-divider vertical class="mx-2" />
-                <v-checkbox
-                    v-model="trim_whitespace"
-                    label="Weißen Rand trimmen"
-                    hide-details
-                    density="comfortable"
-                />
-                <v-text-field
-                    v-model.number="trim_padding"
-                    label="Padding (pt)"
-                    type="number"
-                    min="0"
-                    :disabled="!trim_whitespace"
-                    hide-details
-                    density="comfortable"
-                    style="max-width: 130px"
-                />
+                <template v-if="!csv_only">
+                    <v-divider vertical class="mx-2" />
+                    <v-checkbox
+                        v-model="trim_whitespace"
+                        label="Weißen Rand trimmen"
+                        hide-details
+                        density="comfortable"
+                    />
+                    <v-text-field
+                        v-model.number="trim_padding"
+                        label="Padding (pt)"
+                        type="number"
+                        min="0"
+                        :disabled="!trim_whitespace"
+                        hide-details
+                        density="comfortable"
+                        style="max-width: 130px"
+                    />
+                </template>
             </div>
         </v-card-text>
     </v-card>
@@ -1218,11 +1310,25 @@ function formatDate(iso) {
                 <div>
                     <div class="text-subtitle-2">Im Filter: {{ filtered_lieder.length }}</div>
                     <div class="text-caption text-medium-emphasis">
-                        Davon exportierbar (mit notentext): {{ exportable_count }} — ausgewählt:
-                        {{ selected_count }}
+                        Davon exportierbar{{ csv_only ? '' : ' (mit notentext)' }}:
+                        {{ exportable_count }} — ausgewählt: {{ selected_count }}
                     </div>
                 </div>
                 <v-spacer />
+                <v-btn-toggle
+                    v-model="export_mode"
+                    mandatory
+                    variant="tonal"
+                    density="comfortable"
+                    :disabled="exporting"
+                >
+                    <v-btn value="zip">
+                        <v-icon class="me-1">mdi-folder-zip</v-icon>Noten + CSV
+                    </v-btn>
+                    <v-btn value="csv">
+                        <v-icon class="me-1">mdi-file-delimited</v-icon>Nur CSV, alle Strophen
+                    </v-btn>
+                </v-btn-toggle>
                 <v-btn
                     color="primary"
                     :loading="exporting || freshness_checking"
@@ -1230,14 +1336,22 @@ function formatDate(iso) {
                     prepend-icon="mdi-download"
                     @click="onExportClick"
                 >
-                    {{ selected_count }} PDF(s) + CSV als ZIP exportieren
+                    <template v-if="csv_only">
+                        {{ selected_count }} Lied(er) als CSV exportieren
+                    </template>
+                    <template v-else>{{ selected_count }} PDF(s) + CSV als ZIP exportieren</template>
                 </v-btn>
+            </div>
+            <div v-if="csv_only" class="text-caption text-medium-emphasis mt-2">
+                Eine CSV-Datei mit Liednummer, Titel, Autoren und Footer, dahinter eine Spalte
+                pro Strophe (strophe1, strophe2, …) – ohne Notenbilder und ohne Dateipfade. Auch
+                Lieder ohne Notentext lassen sich auswählen.
             </div>
             <v-alert v-if="error_msg" class="mt-3" type="error" variant="tonal" density="compact">
                 {{ error_msg }}
             </v-alert>
             <v-alert
-                v-if="selected_without_pdf.length"
+                v-if="!csv_only && selected_without_pdf.length"
                 class="mt-3"
                 type="warning"
                 variant="tonal"
@@ -1333,7 +1447,7 @@ function formatDate(iso) {
     <!-- Summary-Warnung: ausgewählte Lieder, die seit dem letzten Export geändert
          wurden (Issue #22). -->
     <v-alert
-        v-if="selected_stale.length"
+        v-if="!csv_only && selected_stale.length"
         class="mb-4"
         type="warning"
         variant="tonal"
@@ -1520,13 +1634,13 @@ function formatDate(iso) {
                         <tr>
                             <td
                                 class="select-cell"
-                                :class="{ 'select-cell--disabled': !lied.notentext }"
+                                :class="{ 'select-cell--disabled': !isExportable(lied) }"
                                 @click="onRowCheckboxClick(lied.id, $event)"
                                 @mousedown.prevent
                             >
                                 <v-checkbox
                                     :model-value="isSelected(lied.id)"
-                                    :disabled="!lied.notentext"
+                                    :disabled="!isExportable(lied)"
                                     readonly
                                     hide-details
                                     density="compact"

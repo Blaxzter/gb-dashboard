@@ -97,18 +97,27 @@ function resolveLiednummer2026(lied, liednummer2026ById = {}) {
 // Zeilenumbrüche und Mehrfach-Leerzeichen zu einem einzelnen Leerzeichen
 // zusammengefasst und die Strophen mit „\n“ getrennt. Gemeinsam genutzt vom
 // Notentext-Export (CSV) und vom Kopier-Button in der Strophen-Ansicht (Issue #61).
+function formatStropheForExport(strophe) {
+    return (strophe?.strophe || '')
+        .replaceAll('¬', '')
+        .replace(/[\p{Zs}\s]+/gu, ' ')
+        .trim();
+}
+
 function formatStrophenForExport(strophenEinzeln) {
     if (!Array.isArray(strophenEinzeln) || strophenEinzeln.length <= 1) return '';
-    return strophenEinzeln
-        .slice(1)
-        .map((s) =>
-            (s?.strophe || '')
-                .replaceAll('¬', '')
-                .replace(/[\p{Zs}\s]+/gu, ' ')
-                .trim(),
-        )
-        .filter(Boolean)
-        .join('\n');
+    return strophenEinzeln.slice(1).map(formatStropheForExport).filter(Boolean).join('\n');
+}
+
+// Alle Strophen (inkl. Strophe 1) einzeln im selben Format – für den reinen
+// CSV-Export ohne Notenbilder mit einer Spalte pro Strophe. Die Position bleibt
+// erhalten (eine leere Strophe 2 ergibt eine leere Spalte „strophe2“), nur leere
+// Strophen am Ende fallen weg.
+function strophenListeForExport(strophenEinzeln) {
+    if (!Array.isArray(strophenEinzeln)) return [];
+    const liste = strophenEinzeln.map(formatStropheForExport);
+    while (liste.length && !liste[liste.length - 1]) liste.pop();
+    return liste;
 }
 
 // Schreibt Text in die Zwischenablage – moderne Clipboard-API mit Fallback für
@@ -227,6 +236,7 @@ export {
     gesangbuch_kategorie_name_to_icon,
     resolveLiednummer2026,
     formatStrophenForExport,
+    strophenListeForExport,
     writeToClipboard,
     rang_to_color,
     chart_colors,
